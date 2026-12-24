@@ -1,0 +1,10 @@
+* text=auto
+*.pub binary
+*.gz binary
+*.zip binary
+*.mrs binary
+*.jar binary
+*.aar binary
+*.so binary
+*.ico binary
+*.png binary

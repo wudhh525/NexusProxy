@@ -1,0 +1,7 @@
+bin/
+signing/
+tools/android-*/
+tools/build.zip
+tools/sdk.zip
+tools/classes.jar
+tools/jni/

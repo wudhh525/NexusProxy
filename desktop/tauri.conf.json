@@ -1,0 +1,32 @@
+{
+  "productName": "NexusProxy",
+  "version": "0.5.13",
+  "identifier": "app.nexusproxy.win",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "NexusProxy · 星枢代理",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 890,
+        "minHeight": 560,
+        "center": true,
+        "dragDropEnabled": false,
+        "visible": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

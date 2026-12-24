@@ -1,0 +1,31 @@
+.nodePage .nodeTabs{gap:8px}
+.nodePage .nodeActions{margin-top:-7px}
+.nodePage .nodeActions .nodeTools{justify-content:flex-start}
+.nodePage .nodeTools .nodeCount{margin-right:auto}
+@media(min-width:1110px){
+ .nodePage.stack{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center}
+ .nodePage>.card,.nodePage>.hint,.nodePage>.shareToolbar{grid-column:1/-1}
+ .nodePage .nodeActions{margin-top:0}
+ .nodePage .nodeActions .nodeTools{justify-content:flex-end}
+}
+@media(max-width:480px){.nodePage .nodeTabs button{font-size:12px;padding:9px 7px;gap:4px}.nodeTabs .row{gap:2px}}
+.shareToolbar,.shareSelect,.shareToolbar>div,.nodeTools{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.shareToolbar{padding:10px 15px;background:var(--light);border-radius:13px;color:var(--brand);justify-content:space-between}
+.shareToolbar small{color:var(--sub)}
+.shareToolbar button,.nodeTools button{min-height:36px}
+.shareSelect{gap:7px;cursor:pointer;font-size:13px;min-height:34px}
+.shell input[type=checkbox].shareCheck{appearance:auto;width:18px;height:18px;accent-color:var(--brand);padding:0;margin:0;cursor:pointer;flex:none}
+.shareHit{cursor:pointer;min-height:38px;display:flex;align-items:center;padding:0 5px}
+.tr.marked{box-shadow:inset 3px 0 0 var(--brand);background:var(--light)}
+.tr.marked .node b{color:var(--brand)}
+.nodeTools{justify-content:flex-end}
+@media(max-width:1160px){.nodeTools .nodeCount{display:none}}
+@media(max-width:720px){
+ .nodeTools,.shareToolbar>div{width:100%;gap:6px;justify-content:space-between}
+ .nodeTools button,.shareToolbar button{padding:0 9px;font-size:12px;gap:4px}
+ .nodeTools button{flex:1;white-space:nowrap}
+ .shareToolbar{padding:10px 12px;gap:6px}
+ .shareToolbar>div:last-child .primary{margin-left:auto}
+ .shareHit{padding:0 8px;min-height:42px}
+ .shareSelect{font-size:12px}
+}

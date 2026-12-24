@@ -1,0 +1,23 @@
+{
+  "name": "nexus-proxy",
+  "version": "0.5.13",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build",
+    "win": "npm run build && cargo build --release --manifest-path desktop/Cargo.toml"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "flag-icons": "^7.8.0",
+    "lucide-vue-next": "^0.577.0",
+    "vue": "^3.5",
+    "yaml": "^2.8"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6",
+    "typescript": "^5.9",
+    "vite": "^7",
+    "vue-tsc": "^3"
+  }
+}
