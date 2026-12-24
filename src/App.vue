@@ -425,7 +425,7 @@ async function task(title: string, fn: () => Promise<void>) {
   }
 }
 let pendingSave: Promise<void> | undefined;
-function save(strict = false, patch?: Partial<Prefs>) {
+function save(strict = false, patch?: Partial<Prefs>, restartPin = false) {
   if (!ready.value) return;
   // Merge bursts of non-critical writes. Take the snapshot at the head of
   // the queue so a delayed write cannot undo an import that just committed.
@@ -435,7 +435,9 @@ function save(strict = false, patch?: Partial<Prefs>) {
     const snapshot={...toRaw(p),...patch};
     // key is a canonical copy of the entire node, including credentials.
     // Recompute for incoming links only, never persist it twice.
-    await api("save", {...snapshot,nodes:toRaw(snapshot.nodes).map(({key,...n})=>n)});
+    const profile = {...snapshot,nodes:toRaw(snapshot.nodes).map(({key,...n})=>n)};
+    if (restartPin) await api("savePin", {profile,plan:config(snapshot.nodes)});
+    else await api("save", profile);
     if (patch) Object.assign(p, patch);
   });
   queued = write.catch((e) => {
@@ -1799,6 +1801,14 @@ const nodeDraft = reactive({
   pin: "",
   family: "",
 });
+const pinRestart = computed(() => {
+  const n = editingNode.value;
+  if (!running.value || n?.cfg.type !== "hysteria2") return false;
+  const raw = nodeDraft.pin.trim();
+  if (raw === (n.cfg.fingerprint || "")) return false;
+  try { return (raw ? shaPin(raw) : "") !== (n.cfg.fingerprint || ""); }
+  catch { return true; }
+});
 function fillNode(base: { name: string; cfg: Obj }) {
   const c = base.cfg;
   Object.assign(nodeDraft, {
@@ -1837,20 +1847,23 @@ function saveNode() {
         else delete cfg.sni;
         if (f.ports.trim()) cfg.ports = portList(f.ports);
         else delete cfg.ports;
-        if (f.pin.trim()){
-          const pin=shaPin(f.pin);
-          if(pin.includes(",") && (pin!==n.cfg.fingerprint || f.host!==n.cfg.server || f.port!==n.cfg.port))
-            throw Error("请仅填入一枚已核对的指纹");
-          cfg.fingerprint=pin;
-        }
-        else delete cfg.fingerprint;
         if (f.mtu) cfg["udp-mtu"] = validMtu(f.mtu);
         else delete cfg["udp-mtu"];
         if (f.family) cfg["ip-version"] = f.family;
         else delete cfg["ip-version"];
       }
     }
+    if (cfg.type === "hysteria2" && f.pin !== (n.cfg.fingerprint || "")) {
+      if (f.pin.trim()) {
+        const pin = shaPin(f.pin);
+        if (pin.includes(",") && pin !== n.cfg.fingerprint)
+          throw Error("请仅填入一枚已核对的指纹");
+        cfg.fingerprint = pin;
+      } else delete cfg.fingerprint;
+    }
     const changed = JSON.stringify(cfg) !== JSON.stringify(n.cfg);
+    const restart = changed && running.value;
+    if (restart && !pinRestart.value) throw Error("线路已变化，请重新打开节点编辑");
     if (changed) {
       if(issue(cfg))throw Error(issue(cfg));
       if (inspecting.value) throw Error("出口查询进行中，请稍后保存");
@@ -1867,32 +1880,35 @@ function saveNode() {
         await api("end").catch(() => {});
       }
     }
-    const original = { ...n };
-    const lastReport = reports[n.id];
-    if (n.source && !n.origin) n.origin = { name: n.name, cfg: n.cfg };
-    n.name = name;
+    const next = { ...n, name, cfg };
+    if (n.source && !n.origin) next.origin = { name: n.name, cfg: n.cfg };
     if (changed) {
-      n.cfg = cfg;
-      if (!n.source) n.key = nodeKey(cfg);
-      clearResults(n);
+      if (!n.source) next.key = nodeKey(cfg);
+      clearResults(next, false);
     }
-    if (
-      n.origin &&
-      n.origin.name === name &&
-      nodeKey(n.origin.cfg) === nodeKey(cfg)
-    )
-      delete n.origin;
+    if (next.origin && next.origin.name === name && nodeKey(next.origin.cfg) === nodeKey(cfg))
+      delete next.origin;
+    if (restart) {
+      revision++;
+      checking.value = false;
+      busy.value = "应用指纹并重连";
+    }
     try {
-      await save(true);
-    } catch {
-      if (!original.origin) delete n.origin;
-      Object.assign(n, original);
-      if (lastReport) reports[n.id] = lastReport;
+      await save(true, {nodes:p.nodes.map(o => o.id === n.id ? next : o)}, restart);
+    } catch (e) {
+      if (restart) { void poll(); throw e; }
       throw Error("保存失败，已保留原节点与指纹。请检查磁盘空间和权限后重试。");
+    }
+    if (changed) delete reports[n.id];
+    if (restart) {
+      resetStats();
+      since.value = Date.now();
+      void poll();
+      void check();
     }
     open("");
     editingNode.value = undefined;
-    notice("已保存节点：" + name);
+    notice((restart ? "已保存并重启内核：" : "已保存节点：") + name);
   });
 }
 function nodeKey(c: Obj) {
@@ -2681,11 +2697,9 @@ onMounted(async () => {
               </button>
               <button class="node" :title="info(n)" @click="picking?togglePick(n.id):choose(n)">
                 <b>{{ n.name }}</b><small>{{ endpoint(n.cfg) }}</small>
-                <small class="cert" v-if="n.origin"
-                  >已自定义 · 订阅更新时保留</small
-                ><small class="cert" v-if="n.certNotice"
-                  >源要求跳过验证 · 仍校验</small
-                >
+                <small v-if="n.origin || n.certNotice" class="cert"
+                  :title="[n.origin && '已自定义，订阅更新时保留', n.certNotice && '源要求跳过验证，仍执行校验'].filter(Boolean).join(' · ')"
+                  >{{ [n.origin && '已自定义', n.certNotice && '仍校验证书'].filter(Boolean).join(' · ') }}</small>
                 <small class="bad" v-if="blocked(n)">{{ blocked(n) }}</small>
               </button>
             </div>
@@ -2694,7 +2708,7 @@ onMounted(async () => {
               ><small class="transport" v-if="transportName(n)"
                 >{{ transportName(n) }} · {{ engineName(n) }}</small
               ></span
-            ><span class="cut"
+            ><span class="cut" :title="sources.get(n.source) || '本地导入'"
               >{{ sources.get(n.source) || "本地导入"
               }}<button
                 v-if="eligible(n)"
@@ -2806,10 +2820,7 @@ onMounted(async () => {
         </div>
         <p v-if="picking" class="hint"><Info/>勾选后右键导出，Ctrl+C 复制已选节点的明文链接（含密码）。跨筛选保留选择，全选覆盖筛选结果的所有页。</p>
         <p v-else class="hint">
-          <Info />右键节点可直接导出。点击国旗或地球单查出口地区，「查出口」批量刷新。国旗为上次查询结果，不代表服务器位置。{{
-            delayLabel
-          }}通过 www.gstatic.com 检测，HY2 单测失败时以 Cloudflare
-          复核。下载测速流量可选，每条 {{ p.downloadMB }} MB（上次设置）。
+          <Info />右键导出 · 点击国旗刷新出口位置 · {{delayLabel}}使用 gstatic，HY2 失败时以 Cloudflare 复核 · 下载量可选，上次 {{p.downloadMB}} MB/节点
         </p>
       </section>
       <section v-else-if="page === 2" class="stack">
@@ -3037,7 +3048,7 @@ onMounted(async () => {
                 >{{ pack.builtin ? "内置" : "已更新" }} ·
                 {{ pack.date.slice(0, 10) }} · {{ pack.rev.slice(0, 7) }} ·
                 {{ pack.domains.toLocaleString() }} 条域名 ·
-                {{ pack.ips.toLocaleString() }} 条 IP 网段</small
+                {{ pack.ips.toLocaleString() }} 条 IP 网段 · {{ (pack.world || 0).toLocaleString() }} 条境外域名</small
               >
               <small v-if="pack.fallback" class="bad"
                 >缓存不可用，已回退到内置规则。</small
@@ -3065,7 +3076,7 @@ onMounted(async () => {
                       stats.rulesRevision &&
                       stats.rulesRevision !== pack.rev
                     ? "规则已更换，断开再连接后生效。"
-                    : "规则模式下按中国大陆域名和 IP 网段直连。"
+                    : "先匹配国内域名和已知 IP，境外域名走主线路。两库均未命中时再解析 IP 复核；手动和 AI 规则优先。"
             }}更新从 GitHub 拉取，不覆盖手动规则。</small
           >
         </div>
@@ -3107,7 +3118,7 @@ onMounted(async () => {
             </select>
           </div>
           <div v-if="p.mode === 'all'" class="notice">
-            全局模式仅回环直连，若设有 AI
+            全局模式保留本机和局域网直连，若设有 AI
             固定线路仍会生效。切回「规则」可查看和编辑
             {{ p.rules.length }} 条自定义规则。
           </div>
@@ -3206,7 +3217,7 @@ onMounted(async () => {
         <p class="hint">
           <ListFilter />{{
             p.mode === "all"
-              ? "全局模式下仅保留本机回环直连，自定义规则不生效。"
+              ? "全局模式下保留本机和局域网直连，自定义规则不生效。"
               : "规则从上到下依次匹配。断开代理后可修改规则。"
           }}
         </p>
@@ -3358,9 +3369,9 @@ onMounted(async () => {
               :title="[r.host,r.ip,r.network].filter(Boolean).join(' · ')"
               >{{ r.host }}:{{ r.port }}<small class="transport cut">{{r.network?.toUpperCase()}} {{r.ip!==r.host?r.ip:""}}</small></span
             ><span class="cut" :title="r.rule + ' · ' + (r.match || '')"
-              >{{ r.rule
+              >{{ r.match === "CN-Domain" ? "国内域名" : r.match === "CN-IP" ? "国内 IP" : r.match === "World-Domain" ? "境外域名" : r.rule
               }}<small class="transport cut">{{ r.match }}</small></span
-            ><span class="cut" :title="nameOf(r.via)">{{ nameOf(r.via) }}</span
+            ><span class="cut" :class="{good:r.via==='DIRECT'}" :title="nameOf(r.via)">{{ r.via === "DIRECT" ? "直连 · DIRECT" : nameOf(r.via) }}</span
             ><span>{{ size(r.down) }} / {{ size(r.up) }}</span>
           </div>
           <div class="empty" v-if="!connections.length">
@@ -3506,7 +3517,7 @@ onMounted(async () => {
             验证主线路。结果仅代表此检测地址的可达性。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.5.13 · Windows x64</span
+            <span>NexusProxy 0.5.14 · Windows x64</span
             ><button
               class="link"
               @click="
@@ -3831,7 +3842,7 @@ onMounted(async () => {
             </select>
           </div>
           <div class="releaseInfo">
-            <div class="space"><b>星枢代理 · v0.5.13</b>
+            <div class="space"><b>星枢代理 · v0.5.14</b>
               <div class="row" v-if="p.updateFeed">
                 <button class="outline" :disabled="!!updating" @click="kernelAction('app','check')">检查版本</button>
                 <button v-if="versions.app.available" class="light" :disabled="!!updating" @click="kernelAction('app','update')">下载安装包</button>
@@ -3947,7 +3958,7 @@ onMounted(async () => {
 
     <ExportDialog v-if="modal==='share'" :items="pickedRows" :port="p.port" :ipv6="p.ipv6" :mtu="p.hyMtu" :send="sendNodes" @done="doneSharing" @close="close"/>
     <div v-else-if="modal" class="overlay" @mousedown.self="close">
-      <div class="dialog card">
+      <div class="dialog card" :class="{nodeEditor:modal==='node'}">
         <div class="space">
           <h2>
             {{
@@ -4146,7 +4157,7 @@ onMounted(async () => {
               v-model="nodeDraft.pin" :cfg="editingNode.cfg" :node-id="editingNode.id"
               :host="nodeDraft.host" :port="nodeDraft.port" :ports="nodeDraft.ports"
               :sni="nodeDraft.sni" :family="nodeDraft.family" :ipv6="p.ipv6"
-              :locked="locked" :busy="!!busy" @loading="pinLoading = $event"
+              :busy="!!busy" @loading="pinLoading = $event"
             />
             <small
               >IPv6 地址可带或不带方括号。使用 IP 连接时，请核对 SNI。节点 MTU
@@ -4155,7 +4166,7 @@ onMounted(async () => {
           </template>
           <small>{{
             running
-              ? "运行时可改名称。修改连接参数请先断开。"
+              ? pinRestart ? "保存后将重启内核，现有连接会中断。新内核启动失败时尝试恢复原线路。" : editingNode.cfg.type === "hysteria2" ? "可直接编辑指纹。修改地址、端口等参数请先断开。" : "运行时可改名称。修改连接参数请先断开。"
               : "请只填写受信任的服务器。更改地址不会自动改变原有认证参数。"
           }}</small>
         </template>
@@ -4277,7 +4288,7 @@ onMounted(async () => {
                     ? "保存并更新"
                     : modal === "confirm"
                       ? confirmLabel
-                      : "保存")
+                      : modal === "node" && pinRestart ? "保存并重连" : "保存")
             }}
           </button>
         </footer>

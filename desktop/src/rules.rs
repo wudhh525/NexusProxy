@@ -18,6 +18,10 @@ pub struct Pack {
     date: String,
     domains: Vec<u8>,
     ips: Vec<u8>,
+    #[serde(default)]
+    world: Vec<u8>,
+    #[serde(default)]
+    world_count: usize,
     domain_count: usize,
     ip_count: usize,
     #[serde(default)]
@@ -36,6 +40,8 @@ impl Pack {
             date: "2026-12-22T03:27:53Z".into(),
             domains: include_bytes!("../../rules/geosite.mrs").to_vec(),
             ips: include_bytes!("../../rules/geoip.mrs").to_vec(),
+            world: include_bytes!("../../rules/world.mrs").to_vec(),
+            world_count: 26855,
             domain_count: 110177,
             ip_count: 5427,
             ai: include_bytes!("../../rules/ai-world.mrs").to_vec(),
@@ -54,6 +60,11 @@ impl Pack {
             .and_then(|b| protect(b, false).ok())
             .and_then(|data| serde_json::from_slice::<Self>(&data).ok());
         if let Some(mut p) = data {
+            if p.world.is_empty() {
+                // Upgrade a four-file cache without replacing its newer CN lists.
+                p.world = include_bytes!("../../rules/world.mrs").to_vec();
+                p.world_count = 26855;
+            }
             if p.ai.is_empty() || p.mainland.is_empty() {
                 let b = Self::builtin();
                 p.ai = b.ai;
@@ -67,14 +78,15 @@ impl Pack {
         }
     }
     pub fn count(&self,name:&str)->usize{
-        match name{"CN-IP"=>self.ip_count,"CN-Domain"=>self.domain_count,"AI-CN"=>self.mainland_count,"AI-World"=>self.ai_count,_=>0}
+        match name{"CN-IP"=>self.ip_count,"CN-Domain"=>self.domain_count,"World-Domain"=>self.world_count,"AI-CN"=>self.mainland_count,"AI-World"=>self.ai_count,_=>0}
     }
     fn info(&self, warning: bool) -> V {
-        json!({"rev":self.rev,"ai":self.ai_count,"mainland":self.mainland_count,"date":self.date,"domains":self.domain_count,"ips":self.ip_count,"fallback":warning,"builtin":self.rev==REV})
+        json!({"rev":self.rev,"ai":self.ai_count,"mainland":self.mainland_count,"date":self.date,"domains":self.domain_count,"world":self.world_count,"ips":self.ip_count,"fallback":warning,"builtin":self.rev==REV})
     }
     pub fn copy(&self, path: &Path) -> R<()> {
         fs::write(path.join("ai-world.mrs"), &self.ai).map_err(err)?;
         fs::write(path.join("ai-cn.mrs"), &self.mainland).map_err(err)?;
+        fs::write(path.join("world.mrs"), &self.world).map_err(err)?;
         fs::write(path.join("cn-domain.mrs"), &self.domains).map_err(err)?;
         fs::write(path.join("cn-ip.mrs"), &self.ips).map_err(err)
     }
@@ -92,10 +104,10 @@ pub fn configure(cfg: &mut V, folder: &Path, settings: &V, mut other: V) -> R<St
         domestic.as_array_mut().unwrap().insert(0,json!("SUB-RULE,(OR,((NETWORK,tcp),(NETWORK,udp))),NX-START"));
         cfg["rules"]=domestic;
     }
-    // HTTP CONNECT/SOCKS domain targets stay unresolved until an outbound is selected.
+    // Unmatched CONNECT/SOCKS hostnames use protected DNS for the CN-IP lookup.
     // Bind no DNS listener, leave Windows DNS settings alone.
     let local=json!(["system","223.5.5.5","119.29.29.29"]);
-    cfg["dns"]=json!({"enable":true,"ipv6":cfg["ipv6"],"enhanced-mode":"redir-host",
+    cfg["dns"]=json!({"enable":true,"ipv6":cfg["ipv6"],"enhanced-mode":"redir-host","cache-algorithm":"arc",
         "proxy-server-nameserver":local,"direct-nameserver":local,"direct-nameserver-follow-policy":false,
         "nameserver":["https://1.1.1.1/dns-query#NEXUS","https://8.8.8.8/dns-query#NEXUS"],
         "nameserver-policy":{"+.local":["system"],"+.lan":["system"]}});
@@ -229,7 +241,16 @@ fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool) -> R<()> 
         providers["CN-IP"] =
             json!({"type":"file","behavior":"ipcidr","format":"mrs","path":"./cn-ip.mrs"});
         rules.push(json!("RULE-SET,CN-Domain,DIRECT"));
+        // Honor known domestic destinations first (including IPs resolved
+        // by earlier rules). Avoid a blocking DoH query for known foreign sites.
         rules.push(json!("RULE-SET,CN-IP,DIRECT,no-resolve"));
+        if last == "MATCH,NEXUS" {
+            providers["World-Domain"] =
+                json!({"type":"file","behavior":"domain","format":"mrs","path":"./world.mrs"});
+            rules.push(json!("RULE-SET,World-Domain,NEXUS"));
+            // CONNECT/SOCKS hostnames absent from both datasets need IP fallback.
+            rules.push(json!("RULE-SET,CN-IP,DIRECT"));
+        }
     }
     rules.push(last);
     Ok(())
@@ -331,18 +352,20 @@ pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<
     let mut pack = Pack {
         rev: rev.into(),
         date: date.into(),
-        domains: get(&c, &format!("{base}/geosite/cn.mrs"), 8 * 1024 * 1024,"1/4 国内域名",out)?,
-        ips: get(&c, &format!("{base}/geoip/cn.mrs"), 2 * 1024 * 1024,"2/4 国内 IP",out)?,
+        domains: get(&c, &format!("{base}/geosite/cn.mrs"), 8 * 1024 * 1024,"1/5 国内域名",out)?,
+        ips: get(&c, &format!("{base}/geoip/cn.mrs"), 2 * 1024 * 1024,"2/5 国内 IP",out)?,
         ai: get(
             &c,
             &format!("{base}/geosite/category-ai-!cn.mrs"),
-            2 * 1024 * 1024,"3/4 国际 AI",out,
+            2 * 1024 * 1024,"3/5 国际 AI",out,
         )?,
         mainland: get(
             &c,
             &format!("{base}/geosite/category-ai-cn.mrs"),
-            2 * 1024 * 1024,"4/4 国内 AI",out,
+            2 * 1024 * 1024,"4/5 国内 AI",out,
         )?,
+        world: get(&c, &format!("{base}/geosite/geolocation-!cn.mrs"), 8 * 1024 * 1024,"5/5 境外域名",out)?,
+        world_count: 0,
         ai_count: 0,
         mainland_count: 0,
         domain_count: 0,
@@ -357,11 +380,13 @@ pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<
         pack.ai_count = validate(&core, &folder, "domain", "ai-world.mrs")?;
         pack.mainland_count = validate(&core, &folder, "domain", "ai-cn.mrs")?;
         pack.domain_count = validate(&core, &folder, "domain", "cn-domain.mrs")?;
+        pack.world_count = validate(&core, &folder, "domain", "world.mrs")?;
         pack.ip_count = validate(&core, &folder, "ipcidr", "cn-ip.mrs")?;
         Ok(())
     })();
     for name in [
         "verify.txt",
+        "world.mrs",
         "ai-world.mrs",
         "ai-cn.mrs",
         "cn-domain.mrs",

@@ -4,8 +4,8 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 
 | 平台 | 版本 | 网络接入 | 安装包选择 |
 | --- | --- | --- | --- |
-| Windows x64 | 0.5.13 | 系统代理或本地端口 | Setup 安装版或便携 EXE |
-| Android 10 及以上 | 0.7.1 | Android VpnService，支持按应用分流 | 多数手机选 arm64-v8a；不确定架构时选 universal |
+| Windows x64 | 0.5.14 | 系统代理或本地端口 | [安装版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-Setup-x64.exe) · [便携版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-x64.exe) |
+| Android 10 及以上 | 0.7.1 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.13-android-0.7.1/NexusProxy-0.7.1-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.13-android-0.7.1/NexusProxy-0.7.1-android-universal.apk) |
 
 [版本记录](CHANGELOG.md) · [发布页](https://github.com/wudhh525/NexusProxy/releases)
 
@@ -35,6 +35,11 @@ Android 构建另需 JDK 17+、Python 3。执行 `./android/build.ps1`，脚本�
 
 ## 发布与隐私
 
-将安装包和对应更新清单作为同一个 Release 的附件发布。Windows 使用 `windows-x64.json`，Android 使用按架构列出 APK 的 JSON 清单。客户端须能通过 HTTPS 直接读取清单及同目录安装包；私有仓库不能直接作为匿名更新源。
+在应用更新设置中填写对应的清单地址：
+
+- Windows：`https://github.com/wudhh525/NexusProxy/releases/latest/download/windows-x64.json`
+- Android：`https://github.com/wudhh525/NexusProxy/releases/latest/download/android.json`
+
+发布时请在最新 Release 中保留两份清单。Windows 安装版需与签名清单一起发布；Android 清单可使用同目录文件名或指向对应版本 APK 的 HTTPS 地址。
 
 不要提交签名目录、订阅链接、节点配置、访问令牌或运行日志。请在仓库外单独保管签名材料。仓库中的 `desktop/updates.pub` 是更新验证公钥。

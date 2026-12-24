@@ -110,7 +110,8 @@ fn config(v: &V, ctl: u16, port: u16, secret: &str, probe: bool) -> R<V> {
             "fc00::/7",
             "fe80::/10",
         ] {
-            rules.push(format!("IP-CIDR,{ip},DIRECT,no-resolve"))
+            let kind = if ip.contains(':') { "IP-CIDR6" } else { "IP-CIDR" };
+            rules.push(format!("{kind},{ip},DIRECT,no-resolve"))
         }
         rules.push("DOMAIN-SUFFIX,local,DIRECT".into());
         rules.push("DOMAIN-SUFFIX,localhost,DIRECT".into());
@@ -212,6 +213,8 @@ fn config(v: &V, ctl: u16, port: u16, secret: &str, probe: bool) -> R<V> {
             groups.push(json!({"name":"AI-FAILOVER","type":"fallback","proxies":[ai_target,backup],
               "url":format!("https://{host}/"),"expected-status":"200-399","interval":120,"timeout":8000,"lazy":false,"max-failed-times":3}));
         }
+        // Avoid a serial timeout on an unreachable address family.
+        cfg["tcp-concurrent"] = json!(ipv6);
         cfg["disable-keep-alive"] = json!(false);
         cfg["keep-alive-idle"] = json!(30);
         cfg["keep-alive-interval"] = json!(15);
@@ -538,6 +541,7 @@ impl Drop for RunFolder {
             "cache.db-wal",
             "cn-ip.mrs",
             "cn-domain.mrs",
+            "world.mrs",
             "ai-world.mrs",
             "ai-cn.mrs",
         ] {
@@ -764,14 +768,15 @@ impl Engine {
         if self.rule_rev.is_empty(){return Ok(());}
         let before=self.api.get("/providers/rules")?;
         pack.copy(&self._folder.0)?;
-        for name in ["CN-Domain","CN-IP","AI-CN","AI-World"] {
+        let names = ["CN-Domain","CN-IP","World-Domain","AI-CN","AI-World"];
+        for name in names {
             if before["providers"].get(name).is_none(){continue;}
             self.api.http.put(format!("{}/providers/rules/{name}",self.api.base))
                 .bearer_auth(&self.api.key).json(&json!({})).send()
                 .and_then(|r|r.error_for_status()).map_err(|_|format!("{name} 热加载失败"))?;
         }
         let after=self.api.get("/providers/rules")?;
-        for name in ["CN-Domain","CN-IP","AI-CN","AI-World"] {
+        for name in names {
             if before["providers"].get(name).is_some() &&
                 after["providers"][name]["ruleCount"].as_u64()!=Some(pack.count(name) as u64){
                 return Err(format!("{name} 规则数量回读不一致"));

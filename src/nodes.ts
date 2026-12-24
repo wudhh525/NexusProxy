@@ -228,12 +228,12 @@ export function portList(raw: string) {
   return s;
 }
 export function shaPin(s: string) {
-  const items = s.replace(/%2c/ig,",").split(/[,，;；\n]/);
+  const items = s.trim().replace(/%2c/ig,",").split(/[,，;；\n]/);
   if(items.length>32)throw Error("证书指纹最多 32 枚");
   return [...new Set(items.map(onePin))].join(",");
 }
 function onePin(s: string) {
-  const raw = s.trim().replace(/^sha-?256[:/]/i,"");
+  const raw = s.trim().replace(/^sha-?256\s*[:/=]\s*/i,"").replace(/[ \t]/g,"");
   const pin = raw.replace(/:/g, "").toLowerCase();
   if (/^[a-zA-Z0-9+/_-]{43}=?$/.test(raw)) {
     const data = atob(raw.replace(/-/g,"+").replace(/_/g,"/"));

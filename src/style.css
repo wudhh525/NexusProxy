@@ -1459,3 +1459,46 @@ aside{min-height:0;overflow-y:auto}
  .dialog{max-height:94vh}
 }
 @media(prefers-reduced-motion:reduce){.shell *:not(.spin){transition:none!important;animation:none!important}}
+
+/* Only the desktop node workspace uses the compact scale. */
+.nodePage.stack { gap: 13px }
+.nodePage :is(.tab,.light,.outline,.primary) {
+  font-size: 12px;
+  height: 31px;
+  padding: 0 11px;
+  gap: 5px;
+  border-radius: 8px;
+}
+.nodePage .nodeTabs .row { gap: 4px }
+.nodePage .nodeTools { gap: 8px }
+.nodePage .tools { padding: 13px 16px }
+.nodePage :is(.tools select,.search) { height: 33px; padding-inline: 10px }
+.nodePage :is(.tools select,.search input:not([type="file"]),.hint,.tr,.delayCell) { font-size: 12px }
+.nodePage .tr:not(.conn,.rule) {
+  grid-template-columns: minmax(0,2.3fr) minmax(114px,1.12fr) minmax(68px,.86fr) minmax(68px,.76fr) minmax(78px,.82fr) 112px;
+  gap: 10px;
+  padding: 7px 16px;
+  min-height: 58px;
+}
+.nodePage .tr.thead { min-height: 35px; padding-block: 5px }
+.nodePage .tr > * { min-width: 0 }
+.nodePage .tr:not(.thead,.selected,.marked):hover { background: var(--fade) }
+.nodePage .node b { font-size: 13px; line-height: 18px }
+.nodePage .node small,.nodePage .transport,.nodePage .duel { margin-top: 3px; font-size: 11px }
+.nodePage .chip { font-size: 10.5px; padding: 3px 5px; letter-spacing: 0 }
+.nodePage .tr .light { height: 28px; padding-inline: 11px }
+.nodePage .tr .icon { width: 25px; height: 28px }
+.nodePage .delayCell { gap: 3px; min-height: 38px; font-variant-numeric: tabular-nums }
+.nodePage .delayCell small { font-size: 11px }
+.nodePage :is(.nodeTabs,.nodeTools,.tools,.tr) svg { width: 15px; height: 15px }
+.nodePage .tr :is(.duel,.delayCell) svg { width: 12px; height: 12px }
+.nodePage .hint { line-height: 1.65 }
+.dialog.nodeEditor { gap: 12px; padding: 18px 22px; width: min(520px,94vw) }
+.nodeEditor .editPair label,.dialog.nodeEditor > label { gap: 5px }
+.nodeEditor :is(input:not([type=checkbox]),select) { height: 33px }
+@media(max-width:1080px) {
+  .nodePage .tr:not(.conn,.rule) { padding-inline: 11px; gap: 6px; grid-template-columns: minmax(0,1fr) 111px 68px 65px 76px 108px }
+  .nodePage .tr .light { padding-inline: 9px }
+  .nodePage .tools { padding-inline: 11px }
+  .nodePage .tools select { max-width: 126px }
+}

@@ -270,6 +270,44 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
             save_profile(&d)?;
             s.keep = d["keepAlive"] == true;
         }
+        // Keep the system proxy pointing at the same port during a user-confirmed
+        // pin change. Commit the profile only after the new core is ready.
+        "savePin" => {
+            let previous = s.launch.as_ref().ok_or("代理已断开，请重新保存")?;
+            let next = &d["plan"];
+            if s.active.is_none() || ["port","system","mode","selected","policy"].iter()
+                .any(|k| previous[*k] != next[*k]) {
+                return Err("当前线路已变化，请重新打开节点编辑".into());
+            }
+            let previous = previous.clone();
+            s.active = None;
+            s.generation += 1;
+            s.failures = 0;
+            let started = Engine::start(next, false).and_then(|engine| {
+                save_profile(&d["profile"]).map_err(|_|"写入配置失败，请检查磁盘和权限")?;
+                Ok(engine)
+            });
+            match started {
+                Ok(engine) => {
+                    s.active = Some(engine);
+                    s.launch = Some(next.clone());
+                    s.problem.clear();
+                }
+                Err(reason) => {
+                    match Engine::start(&previous, false) {
+                        Ok(old) => {
+                            s.active = Some(old);
+                            return Err(format!("{reason}，已恢复原线路，未保存新指纹"));
+                        }
+                        Err(_) => {
+                            s.launch = None;
+                            restore(Some(std::process::id()))?;
+                            return Err(format!("{reason}，原内核未能重启，代理已停止，请检查端口"));
+                        }
+                    }
+                }
+            }
+        }
         "start" => {
             if s.active.is_some() {
                 return Err("请先断开当前连接".into());
