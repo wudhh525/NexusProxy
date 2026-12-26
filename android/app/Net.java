@@ -8,7 +8,7 @@ import java.util.concurrent.*;
 import org.json.*;
 class Net {
  static final String PING="https://www.gstatic.com/generate_204";
- static Request request(String url){return new Request.Builder().url(url).header("User-Agent","NexusProxy/0.7.2 Android").header("Cache-Control","no-cache").build();}
+ static Request request(String url){return new Request.Builder().url(url).header("User-Agent","NexusProxy/0.7.3 Android").header("Cache-Control","no-cache").build();}
  static JSONObject subscription(JSONObject d)throws Exception{
   String url=d.getString("url"),tag=d.optString("etag");
   HttpUrl u=HttpUrl.parse(url);require(u!=null&&u.isHttps()&&u.username().isEmpty()&&u.password().isEmpty(),"订阅仅允许 HTTPS 链接");

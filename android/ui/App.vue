@@ -381,32 +381,106 @@ function selectEngine(mode: string) {
   save();
 }
 const releaseFeed=ref("");
-const updateCards=computed(()=>[{kind:"app",name:"星枢代理",repo:"Android · "+abi.value},...engines.value]);
+const updateCards=computed(()=>[...engines.value,{kind:"app",name:"星枢代理",repo:"Android · "+abi.value}]);
 const waitingInstall=computed(()=>updateCards.value.some(e=>versions[e.kind]?.waiting));
+const coreBusy=computed(()=>!!busy.value||testing.value||selfTesting.value||!!updating.value||waitingInstall.value);
+const coreStep=ref(""),transfer=ref(""),transferProgress=ref<Obj>({});
+let queue:string[]=[],pendingCore:{kind:string,ver:string}|undefined;
+let refreshSeq=0;
 async function refreshUpdates(){
+  const seq=++refreshSeq;
   try{
-    for(const e of updateCards.value){
-      const prev=versions[e.kind],result=await api("kernel",{kind:e.kind,action:"info"});
-      if(prev?.waiting&&!result.waiting)versionText[e.kind]="";
-      versions[e.kind]=result;
+    const list=await Promise.all(updateCards.value.map(async e=>({kind:e.kind,result:await api("kernel",{kind:e.kind,action:"info"})})));
+    if(seq!==refreshSeq)return;
+    for(const {kind,result} of list){
+      if(versions[kind]?.waiting&&!result.waiting||pendingCore?.kind===kind&&!result.waiting&&!updating.value)versionText[kind]="";
+      versions[kind]=result;
     }
+    await continueInstalls();
   }catch(e){warn(e)}
 }
-async function checkCores(auto=false){
+async function continueInstalls(){
   if(updating.value||waitingInstall.value)return;
-  updating.value="all";
-  try{
-    const cards=updateCards.value.filter(e=>e.kind!=="app"||!!versions.app.feed);
-    await Promise.all(cards.map(e=>kernelAction(e.kind,"check",true)));
-    if(cards.every(e=>!versionError[e.kind]))p.checkedAt=Date.now();
-    if(auto&&p.autoCore&&visible()&&!busy.value&&!testing.value&&!modal.value&&!inspecting.value){
-      const target=engines.value.find(e=>versions[e.kind].available&&!versionError[e.kind]);
-      if(target){
-        if(versions[target.kind].allowed)await kernelAction(target.kind,"update",true);
-        else notice("内核有更新，请在设置 → 内核中授权安装");
+  if(pendingCore){
+    const {kind,ver}=pendingCore;
+    pendingCore=undefined;
+    if(versions[kind].current!==ver){
+      queue=[];coreStep.value=versions[kind].status||"安装未完成，可从已下载的内核继续";
+      return;
+    }
+    coreStep.value=kind+" v"+ver+" 已启用";
+    if(running.value)void poll();
+  }
+  if(!queue.length)return;
+  if(!versions.app.allowed){
+    queue=[];coreStep.value="已下载并校验，请授权安装后点击「安装已下载」";return;
+  }
+  if(!visible()||!document.hasFocus()||busy.value||testing.value||selfTesting.value||modal.value){
+    coreStep.value="内核已就绪，返回前台后可继续安装";return;
+  }
+  const kind=queue.shift()!;
+  const item=versions[kind];
+  if(!item?.staged||!item.available){queue=[];coreStep.value="下载状态已变化，请重新检查";return}
+  pendingCore={kind,ver:item.latest};
+  coreStep.value="正在安装 "+kind+" v"+item.latest+(queue.length?" · 随后安装 "+queue.join("、"):"");
+  const ok=await kernelAction(kind,"apply");
+  if(!ok){
+    queue=[];pendingCore=undefined;coreStep.value=versionText[kind];return;
+  }
+  // Native callbacks may arrive before the bridge responds, or after Android
+  // closes the confirmation sheet. Always reconcile against the installed slot.
+  await refreshUpdates();
+}
+async function prepareCores(kinds:string[],installNow:boolean){
+  queue=[];
+  let failures=0;
+  for(const [i,kind] of kinds.entries()){
+    if(!versions[kind].staged){
+      coreStep.value="准备 "+(i+1)+"/"+kinds.length+" · "+kind;
+      const ok=await kernelAction(kind,"prepare",true);
+      if(!ok){
+        failures++;
+        if(versionText[kind]?.includes("暂停")){coreStep.value="已暂停 · 重新点击更新可续传";queue=[];return}
+        continue;
       }
     }
+    if(installNow)queue.push(kind);
+  }
+  coreStep.value=failures?"有 "+failures+" 个内核未能下载，请查看下方提示":installNow?"内核已校验":"已下载并校验，可随时安装";
+}
+async function checkCores(auto=false,quick=false){
+  if(coreBusy.value)return;
+  queue=[];coreStep.value=quick?"正在检查内核…":"";
+  updating.value="all";
+  try{
+    const cards=updateCards.value.filter(e=>e.kind!=="app"||!quick&&!!versions.app.feed);
+    await Promise.all(cards.map(e=>kernelAction(e.kind,"check",true)));
+    const failed=cards.some(e=>versionError[e.kind]);
+    if(!quick&&!failed)p.checkedAt=Date.now();
+    if(quick||(auto&&p.autoCore)){
+      const targets=engines.value.filter(e=>versions[e.kind].available&&!versions[e.kind].held&&(!auto||!versions[e.kind].paused)&&!versionError[e.kind]);
+      if(targets.length)await prepareCores(targets.map(e=>e.kind),true);
+      else if(quick)coreStep.value=failed?"检查未完成，请查看下方错误":engines.value.some(e=>versions[e.kind].held)?"已跳过回滚或取消的版本，可单独手动更新":"当前内核已是最新版本";
+    }
   }finally{updating.value=""}
+  await continueInstalls();
+}
+async function oneCore(kind:string,installNow:boolean){
+  if(coreBusy.value)return;
+  updating.value=kind;
+  try{
+    if(versions[kind].needsCheck&&!await kernelAction(kind,"check",true))return;
+    if(!versions[kind].available)return;
+    await prepareCores([kind],installNow);
+  }finally{updating.value=""}
+  await continueInstalls();
+}
+function revertCore(kind:string,reset=false){
+  const v=versions[kind], target=reset?v.base:v.previousVersion;
+  confirm("将 "+kind+" 从 v"+v.current+" 切换到 v"+target+"。保留节点和规则，使用中的线路会短暂重连。",()=>{
+    queue=[];coreStep.value="";
+    void kernelAction(kind,reset?"reset":"rollback");
+  },reset?"恢复内置版":"确认切换");
 }
 let maintenance=false,foreground=true,lastAttempt=0;
 const visible=()=>foreground&&!document.hidden;
@@ -422,28 +496,43 @@ async function autoUpdate(){
     if(p.autoSubs&&p.subs.length&&due(p.subsAt)&&visible()&&!running.value&&!busy.value&&!testing.value&&!modal.value&&!inspecting.value)await syncAll(true);
   }finally{maintenance=false}
 }
-async function kernelAction(kind:string,action:string,batch=false){
-  if(updating.value&&!batch)return;
+async function kernelAction(kind:string,action:string,batch=false):Promise<boolean>{
+  if(updating.value&&!batch)return false;
   if(!batch)updating.value=kind;
   const sink=new Channel<Obj>();
-  sink.onmessage=v=>{versionText[kind]=progressLabel(v)};
+  if(action==="prepare"){transfer.value=kind;transferProgress.value={}}
+  sink.onmessage=v=>{
+    versionText[kind]=progressLabel(v);
+    if(transfer.value===kind)transferProgress.value=v;
+  };
   versionError[kind]=false;
   versionText[kind]=action==="check"?"检查版本…":"处理中…";
   try{
-    if(action==="pick"){
-      await api("pickApk",null,sink);action="info";
+    const local=action==="importCore";
+    if(local||action==="pick"){
+      const picked=await api(local?"pickCore":"pickApk",{kind},sink);
+      if(!picked){versionText[kind]="";return false}
+      action="info";
     }
+    if(action==="cancel"){queue=[];pendingCore=undefined;coreStep.value=""}
+    if(local)coreStep.value=kind+" 本地文件已校验，可点击「安装已下载」";
     const result=await api("kernel",{kind,action,url:releaseFeed.value},sink);
     versions[kind]=result;
     if(kind==="app"&&(action==="feed"||!ready.value))releaseFeed.value=result.feed||"";
-    versionText[kind]=action==="check"?(result.available?"有新版可用":"已是最新版本"):action==="feed"?"已保存发布地址":"";
+    versionText[kind]=action==="check"?(result.available?"有新版可用":"已是最新版本"):action==="feed"?"已保存发布地址":local?"已验证本地内核，请确认安装":"";
     if(action!=="info")log(kind+" · "+(versionText[kind]||result.status||"操作完成"));
-    if(["reset","rollback","cancel"].includes(action))await refreshUpdates();
+    if(["reset","rollback","cancel"].includes(action)){await refreshUpdates();if(running.value)void poll()}
+    return true;
   }catch(e){
-    versionError[kind]=true;
-    versionText[kind]=String(e);
-    if(action!=="info")log(kind+" · "+String(e));
-  }finally{if(!batch)updating.value=""}
+    versionText[kind]=e instanceof Error?e.message:String(e);
+    versionError[kind]=!(action==="prepare"&&versionText[kind].includes("已暂停"));
+    if(action!=="info")log(kind+" · "+versionText[kind]);
+    if(action==="prepare"||action==="apply")try{versions[kind]=await api("kernel",{kind,action:"info"})}catch{}
+    return false;
+  }finally{
+    if(action==="prepare")transfer.value="";
+    if(!batch)updating.value="";
+  }
 }
 async function compare(n: NodeInfo) {
   if (busy.value || testing.value || updating.value) return;
@@ -2081,6 +2170,7 @@ onMounted(async () => {
     if(!hasXray.value)p.engine="mihomo";
     for (const e of updateCards.value) await kernelAction(e.kind, "info");
     ;(window as any).refreshUpdates=refreshUpdates;
+    ;(window as any).mobileUpdateFocus=()=>{if(pendingCore||queue.length||waitingInstall.value)void refreshUpdates()};
     mtuDraft.value = p.hyMtu;
     await ruleAction("info");
     ;(window as any).mobileBack=()=>{if(modal.value){close();return true}if(picking.value){endPicking();return true}if(page.value){change(0);return true}return false}
@@ -2102,7 +2192,7 @@ onMounted(async () => {
       lastTime=0;
       void refreshNetwork();void poll();schedule();
       if(appsOpen.value&&page.value===6)void reloadApps();
-      if(page.value===6||waitingInstall.value||versions.app.prepared)void refreshUpdates();
+      if(page.value===6||waitingInstall.value||pendingCore||queue.length||versions.app.prepared)void refreshUpdates();
       function maintain(){
         if(!visible())return;
         void autoUpdate();
@@ -3142,7 +3232,7 @@ onMounted(async () => {
             连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.2 · Android {{abi}}</span
+            <span>NexusProxy 0.7.3 · Android {{abi}}</span
             ><button
               class="link"
               @click="
@@ -3438,7 +3528,7 @@ onMounted(async () => {
           </div>
           <div class="setting">
             <div>本机内核自检<small>在独立端口检查内核、VPN 模块、分流规则和模式切换。不访问你的节点，不改变当前代理。</small></div>
-            <button class="light" :disabled="selfTesting||!!busy||testing" @click="selfTest">{{selfTesting?"检测中…":"开始自检"}}</button>
+            <button class="light" :disabled="coreBusy" @click="selfTest">{{selfTesting?"检测中…":"开始自检"}}</button>
           </div>
           <div v-if="health.length" class="stack">
             <p v-for="line in health" :key="line">{{line}}</p>
@@ -3464,11 +3554,78 @@ onMounted(async () => {
               <option value="mihomo">纯 Mihomo</option>
             </select>
           </div>
-          <div class="space"><h2><RefreshCw/>更新中心</h2><button class="light" :disabled="!!updating||!!busy||testing||waitingInstall" @click="checkCores()"><RefreshCw :class="{spin:!!updating}"/>全部检查</button></div>
+          <div class="coreHub">
+            <div class="space">
+              <h2><RefreshCw :class="{spin:updating==='all'}"/>内核更新</h2>
+              <button class="link" :disabled="coreBusy" @click="checkCores()">全部检查</button>
+            </div>
+            <small>按 {{abi}} 匹配官方版本，先下载再逐个安装。安装时需系统确认，正在使用的线路会短暂重连。</small>
+            <button class="primary" :disabled="coreBusy" @click="checkCores(false,true)">
+              <Download/>{{updating==="all"?"正在检查和准备…":hasXray?"一键更新双内核":"一键更新内核"}}
+            </button>
+            <small v-if="coreStep" role="status">{{coreStep}}</small>
+            <div v-if="transfer" class="coreTransfer">
+              <div class="space"><small>{{versionText[transfer]}}</small>
+                <button class="link" @click="api('kernel',{kind:transfer,action:'pause'}).catch(warn)">暂停</button>
+              </div>
+              <progress v-if="transferProgress.total>0" :value="transferProgress.size" :max="transferProgress.total"/>
+            </div>
+            <button v-if="!versions.app.allowed" class="outline" @click="api('installPermission').catch(warn)">授权系统安装应用和内核</button>
+          </div>
+          <div v-for="e in updateCards" :key="e.kind" class="releaseItem">
+            <div class="space"><h2>{{e.name}}</h2>
+              <button class="light" v-if="e.kind!=='app'||versions.app.feed" :disabled="coreBusy" @click="kernelAction(e.kind,'check')">检查更新</button>
+            </div>
+            <div class="coreVersions">
+              <span><small>当前{{e.kind==='app'?'':versions[e.kind].external?' · 独立':' · 内置'}}</small><b>v{{versions[e.kind].current}}</b></span>
+              <span><small>最新稳定版</small><b :class="{blue:versions[e.kind].available}">{{versions[e.kind].latest?'v'+versions[e.kind].latest:'未检查'}}</b></span>
+              <span v-if="e.kind!=='app'"><small>{{versions[e.kind].previousNewer?"可切回至":"可回滚至"}}</small><b>{{versions[e.kind].previous?'v'+versions[e.kind].previousVersion:'—'}}</b></span>
+            </div>
+            <small>{{e.repo}} <span v-if="stats.versions?.[e.kind]"> · 运行中 v{{stats.versions[e.kind]}}</span></small>
+            <template v-if="e.kind==='app'">
+              <small>本体仅安装同签名的新版 APK。没有在线发布源时，可直接选择本地文件。</small>
+              <details><summary>设置 HTTPS 发布清单</summary>
+                <input type="password" inputmode="url" autocomplete="off" v-model.trim="releaseFeed" placeholder="HTTPS 清单地址（可选）"/>
+                <button class="outline" :disabled="coreBusy" @click="kernelAction('app','feed')">保存地址</button>
+              </details>
+              <button class="outline" :disabled="coreBusy" @click="kernelAction('app','pick')">选择本地 APK</button>
+            </template>
+            <details v-if="versions[e.kind].notes"><summary>更新日志</summary><pre>{{versions[e.kind].notes}}</pre></details>
+            <small v-if="versions[e.kind].held" class="blue">已暂停自动安装此版本，{{versions[e.kind].previousVersion===versions[e.kind].latest?"可直接切回，无需下载。":"仍可手动更新。"}}</small>
+            <small v-if="versionText[e.kind]&&transfer!==e.kind" role="status" :class="versionError[e.kind]?'bad':'blue'">{{versionText[e.kind]}}</small>
+            <small v-if="versions[e.kind].status&&!updating">{{versions[e.kind].status}}</small>
+            <div v-if="e.kind==='app'" class="row">
+              <button v-if="versions.app.available" class="primary" :disabled="coreBusy" @click="kernelAction('app','update')">立即更新</button>
+              <button v-if="versions.app.prepared" class="primary" :disabled="!versions.app.allowed||coreBusy" @click="kernelAction('app','install')">安装 v{{versions.app.prepared}}</button>
+            </div>
+            <template v-else>
+              <div class="row coreBtns">
+                <template v-if="versions[e.kind].available&&!versions[e.kind].waiting&&(versions[e.kind].previousVersion!==versions[e.kind].latest||versionError[e.kind])">
+                  <button class="primary" :disabled="coreBusy||versions[e.kind].staged&&!versions.app.allowed" @click="oneCore(e.kind,true)">
+                    {{versions[e.kind].staged?"安装已下载":versions[e.kind].partial?"继续更新":"立即更新"}}
+                  </button>
+                  <button v-if="!versions[e.kind].staged" class="outline" :disabled="coreBusy" @click="oneCore(e.kind,false)">仅下载</button>
+                </template>
+                <button class="outline" :disabled="coreBusy||!versions[e.kind].previous" @click="revertCore(e.kind)">{{versions[e.kind].previousNewer?"切回新版":"回滚内核"}}</button>
+                <button v-if="versions[e.kind].external&&!versions[e.kind].previousBuiltin" class="link" :disabled="coreBusy" @click="revertCore(e.kind,true)">恢复内置版</button>
+              </div>
+              <small v-if="!versions[e.kind].previous&&!versions[e.kind].external">首次升级后可回滚至内置版，不用重新下载。</small>
+              <small v-if="versions[e.kind].available&&versions[e.kind].staged" class="good">已校验 · v{{versions[e.kind].latest}} · {{size(versions[e.kind].size)}}</small>
+              <small v-else-if="versions[e.kind].partial&&!transfer">已保留 {{size(versions[e.kind].partial)}} · 支持断点续传</small>
+              <details v-if="!versions[e.kind].staged&&versions[e.kind].available&&(versions[e.kind].previousVersion!==versions[e.kind].latest||versionError[e.kind])">
+                <summary>从本地导入内核</summary>
+                <small>请先联网检查版本，获取官方 SHA-256。仅接受匹配本机架构、与该版本完全一致的原始 {{e.kind==='mihomo'?'.gz':'.zip'}} 文件，不要解压。</small>
+                <button class="outline" :disabled="coreBusy||!versions[e.kind].available||versions[e.kind].needsCheck" @click="kernelAction(e.kind,'importCore')"><FileUp/>选择官方压缩包</button>
+              </details>
+            </template>
+            <button v-if="versions[e.kind].waiting" class="outline" :disabled="!!updating" @click="kernelAction(e.kind,'cancel')">取消等待</button>
+          </div>
+          <small>内核使用独立安装包，安装后会核对签名、文件摘要并尝试启动。失败时保留原版本。回滚不会删除节点或规则。</small>
+          <div class="space"><h2><Clock3/>自动维护</h2></div>
           <div class="setting"><div>自动检查更新<small>打开应用或返回前台时，每 24 小时检查一次。</small></div>
             <button class="toggle" role="switch" :aria-checked="p.autoCheck" :class="{checked:p.autoCheck}" @click="p.autoCheck=!p.autoCheck"><i/></button>
           </div>
-          <div class="setting"><div>自动更新代理内核<small>自动检查并下载一个可用更新，可能使用移动数据。安装仍需系统确认，运行中将短暂重连。</small></div>
+          <div class="setting"><div>自动更新代理内核<small>前台空闲时检查并预下载可用内核，可能使用移动数据。安装需系统确认，回滚的版本不自动重装。</small></div>
             <button class="toggle" role="switch" :aria-checked="p.autoCore" :class="{checked:p.autoCore}" @click="p.autoCore=!p.autoCore"><i/></button>
           </div>
           <div class="setting"><div>自动更新国内直连规则<small>前台空闲时每天检查，验证通过后热加载，失败保留旧规则。</small></div>
@@ -3476,33 +3633,6 @@ onMounted(async () => {
           <div class="setting"><div>自动更新订阅<small>前台空闲且代理断开时，每天按顺序更新，不打断连接。</small></div>
             <button class="toggle" role="switch" aria-label="自动更新订阅" :aria-checked="p.autoSubs" :class="{checked:p.autoSubs}" @click="p.autoSubs=!p.autoSubs"><i/></button></div>
           <small v-if="p.checkedAt">上次批量检查：{{fmtTime(p.checkedAt)}}</small>
-          <button v-if="!versions.app.allowed" class="outline" @click="api('installPermission').catch(warn)">授权系统安装应用和内核</button>
-          <div v-for="e in updateCards" :key="e.kind" class="releaseItem">
-            <div class="space"><b>{{e.name}} · v{{versions[e.kind].current}}</b>
-              <button class="light" v-if="e.kind!=='app'||versions.app.feed" :disabled="!!updating||waitingInstall" @click="kernelAction(e.kind,'check')">检查更新</button>
-            </div>
-            <small>{{e.repo}} <span v-if="stats.versions?.[e.kind]"> · 运行中 v{{stats.versions[e.kind]}}</span></small>
-            <template v-if="e.kind==='app'">
-              <small>本体仅安装同签名的新版 APK。没有在线发布源时，可直接选择本地文件。</small>
-              <details><summary>设置 HTTPS 发布清单</summary>
-                <input type="password" inputmode="url" autocomplete="off" v-model.trim="releaseFeed" placeholder="HTTPS 清单地址（可选）"/>
-                <button class="outline" :disabled="!!updating" @click="kernelAction('app','feed')">保存地址</button>
-              </details>
-              <button class="outline" :disabled="!!updating||waitingInstall" @click="kernelAction('app','pick')">选择本地 APK</button>
-            </template>
-            <b v-if="versions[e.kind].latest">最新 v{{versions[e.kind].latest}}</b>
-            <details v-if="versions[e.kind].notes"><summary>更新日志</summary><pre>{{versions[e.kind].notes}}</pre></details>
-            <small v-if="versionText[e.kind]" role="status" :class="versionError[e.kind]?'bad':'blue'">{{versionText[e.kind]}}</small>
-            <small v-if="versions[e.kind].status&&!updating">{{versions[e.kind].status}}</small>
-            <div class="row">
-              <button v-if="versions[e.kind].available" class="primary" :disabled="!!busy||testing||!!updating||waitingInstall||(!versions.app.allowed&&e.kind!=='app')" @click="kernelAction(e.kind,'update')">立即更新</button>
-              <button v-if="e.kind==='app'&&versions.app.prepared" class="primary" :disabled="!versions.app.allowed||!!updating||waitingInstall" @click="kernelAction('app','install')">安装 v{{versions.app.prepared}}</button>
-              <button v-if="versions[e.kind].waiting" class="outline" @click="kernelAction(e.kind,'cancel')">取消等待</button>
-              <button v-if="e.kind!=='app'&&versions[e.kind].previous" class="outline" :disabled="!!updating||!!busy||waitingInstall||testing" @click="kernelAction(e.kind,'rollback')">切换上一版</button>
-              <button v-if="e.kind!=='app'&&versions[e.kind].base!==versions[e.kind].current" class="link" :disabled="!!updating||!!busy||waitingInstall||testing" @click="kernelAction(e.kind,'reset')">恢复内置版</button>
-            </div>
-          </div>
-          <small>内核来自官方 GitHub Release，校验 SHA-256 后在设备上生成为独立内核包（A/B），不含界面、不申请权限。请确认系统安装提示。未通过启动验证时保留上一版本。</small>
         </div>
         <div v-if="settingTab===4" class="card options">
         <h2><Info/>系统图标与通知</h2>

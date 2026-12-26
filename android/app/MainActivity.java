@@ -16,7 +16,7 @@ import java.lang.ref.WeakReference;
 public final class MainActivity extends Activity {
  static final String HOST="appassets.androidplatform.net";
  WebView web;
- String readJob,apkJob;
+ String readJob,apkJob,coreJob,coreKind;
  static WeakReference<MainActivity> current=new WeakReference<>(null);
  String fileJob, fileBody;
  String waiting, pending;boolean ready;
@@ -106,6 +106,16 @@ public final class MainActivity extends Activity {
        catch(Exception e){resolve(key,null,"请在系统设置中搜索「安装未知应用」");}});
      return;
     }
+    if(op.equals("pickCore")){
+     runOnUiThread(()->{try{
+       if(coreJob!=null){resolve(key,null,"请先完成内核文件选择");return;}
+       String kind=new JSONObject(raw).getString("kind");
+       CoreDownloads.release(kind);
+       coreJob=key;coreKind=kind;
+       startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),46);
+     }catch(Exception e){coreJob=null;resolve(key,null,error(e));}});
+     return;
+    }
     if(op.equals("pickApk")){
      runOnUiThread(()->{try{
        if(apkJob!=null){resolve(key,null,"请先完成安装包选择");return;}
@@ -180,6 +190,16 @@ public final class MainActivity extends Activity {
  }
  protected void onActivityResult(int request,int result,Intent i){
   super.onActivityResult(request,result,i);
+  if(request==46&&coreJob!=null){
+    String key=coreJob,kind=coreKind;coreJob=coreKind=null;
+    Uri uri=i==null?null:i.getData();
+    if(result!=RESULT_OK||uri==null||!"content".equals(uri.getScheme())){resolve(key,false,"");return;}
+    pool.execute(()->{try{
+      updates.set(row->js("window.nexusEvent("+JSONObject.quote(key)+","+JSONObject.quote(row.toString())+")"));
+      CoreDownloads.local(kind,uri);resolve(key,true,"");
+    }catch(Exception e){resolve(key,null,Downloads.fault(e));}finally{updates.remove();}});
+    return;
+  }
   if(request==45&&apkJob!=null){
     String key=apkJob;apkJob=null;
     Uri uri=i==null?null:i.getData();
@@ -221,6 +241,10 @@ public final class MainActivity extends Activity {
   }
  }
  public void onBackPressed(){js("if(!window.mobileBack?.()) NexusMobile.minimize()");}
+ public void onWindowFocusChanged(boolean focus){
+   super.onWindowFocusChanged(focus);
+   if(focus&&ready)js("window.mobileUpdateFocus?.()");
+ }
  protected void onResume(){super.onResume();if(web!=null){web.onResume();js("window.mobileVisible?.(true)");}}
  protected void onPause(){if(web!=null){js("window.mobileVisible?.(false)");web.onPause();}super.onPause();}
  protected void onDestroy(){if(current.get()==this)current.clear();fileBody=null;if(web!=null){web.removeJavascriptInterface("NexusMobile");web.stopLoading();if(web.getParent() instanceof ViewGroup)((ViewGroup)web.getParent()).removeView(web);web.destroy();web=null;}super.onDestroy();}

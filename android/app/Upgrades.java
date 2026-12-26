@@ -55,20 +55,32 @@ final class Upgrades {
      require(url.equals(f.getString("browser_download_url")),"上游下载地址不匹配");
      String hash=f.optString("digest");
      require(hash.matches("sha256:[0-9a-f]{64}"),"上游未提供 SHA-256，已停止更新");
-     return obj("latest",ver,"sha",hash.substring(7),"url",url,"abi",abi,"notes",truncate(release.optString("body")));
+     long size=f.optLong("size");
+     require(size>0&&size<=CoreDownloads.LIMIT&&"uploaded".equals(f.optString("state")),"上游内核附件尚不可用或大小异常");
+     return obj("size",size,"latest",ver,"sha",hash.substring(7),"url",url,"abi",abi,"notes",truncate(release.optString("body")));
    }
    throw new UserError("上游未发布 "+abi+" 版本");
  }
  static JSONObject localInfo(String kind)throws Exception{
    JSONObject result=new JSONObject(prefs().getString("meta."+kind,"{}"));
+   if(!APP.equals(kind))CoreDownloads.describe(result,kind);
    result.remove("url");result.remove("sha");
    if(APP.equals(kind)){
     PackageInfo pi=installed(app.getPackageName());
     result.put("current",pi.versionName).put("available",result.optLong("code")>pi.getLongVersionCode()).put("feed",prefs().getString("app-feed",""));
    }else{
-    String current=version(kind);
-    result.put("current",current).put("base",base(kind)).put("previous",prefs().getString(kind+".prev","").length()>0)
-       .put("available",result.has("latest")&&Rules.newer(result.getString("latest"),current));
+    String current=version(kind),active=prefs().getString(kind+".slot","");
+    String prev=prefs().getString(kind+".prev","");
+    boolean last=prefs().contains(kind+".prev")&&!prev.equals(active);
+    if(last&&!prev.isEmpty())try{installed(CorePack.pkg(prev));}catch(PackageManager.NameNotFoundException missing){last=false;}
+    String before=last?(prev.isEmpty()?base(kind):prefs().getString(prev+".ver","")):"";
+    String held=prefs().getString(kind+".hold","");
+    boolean available=result.has("latest")&&Rules.newer(result.getString("latest"),current);
+    result.put("current",current).put("base",base(kind)).put("external",!active.isEmpty())
+       .put("previous",!before.isEmpty()).put("previousVersion",before).put("previousBuiltin",last&&prev.isEmpty())
+       .put("previousNewer",!before.isEmpty()&&Rules.newer(before,current))
+       .put("held",available&&held.equals(result.optString("latest")))
+       .put("available",available).put("needsCheck",!result.has("size")||!Core.abi().equals(result.optString("abi")));
    }
    return result.put("allowed",pm().canRequestPackageInstalls()).put("status",prefs().getString("status."+kind,""));
  }
@@ -93,7 +105,7 @@ final class Upgrades {
  static File binary(String kind){
    String slot=prefs().getString(kind+".slot","");
    if(!slot.isEmpty())try{return checkSlot(kind,slot);}catch(Throwable e){
-     prefs().edit().remove(kind+".slot").putString("status."+kind,"内核包不可用，已回退到内置版").apply();
+     prefs().edit().remove(kind+".slot").putString(kind+".hold",version(kind)).putString("status."+kind,"内核包不可用，已回退到内置版").apply();
    }
    return new File(lib(kind));
  }
@@ -109,38 +121,69 @@ final class Upgrades {
      String url=d.optString("url").trim();if(!url.isEmpty())Downloads.https(url);
      prefs().edit().putString("app-feed",url).remove("meta.app").remove("status.app").apply();
    }
+   if(op.equals("pause")&&!APP.equals(kind))CoreDownloads.pause(kind);
    if(op.equals("check")){
      JSONObject meta=updateMeta(kind);
-     prefs().edit().putString("meta."+kind,meta.toString()).apply();
+     synchronized(installLock){
+       if(!APP.equals(kind)&&!meta.getString("sha").equals(prefs().getString(kind+".archive","")))CoreDownloads.clear(kind);
+       prefs().edit().putString("meta."+kind,meta.toString()).apply();
+     }
    }
-   if(op.equals("update")){
+   if(!APP.equals(kind)&&(op.equals("prepare")||op.equals("apply"))){
      synchronized(installLock){
        require(prefs().getString("pending","").isEmpty(),"请先完成上一次系统安装或取消等待");
-       if(!APP.equals(kind))require(pm().canRequestPackageInstalls(),"请先允许星枢代理安装应用");
+       JSONObject m=CoreDownloads.release(kind);
+       if(op.equals("prepare"))CoreDownloads.prepare(kind,m);
+       else{
+         require(pm().canRequestPackageInstalls(),"请先授权系统安装应用和内核");
+         File archive=CoreDownloads.cache(kind,".ready");
+         Downloads.stage("复核 "+kind+" · SHA-256");
+         if(!CoreDownloads.valid(archive,m)){archive.delete();throw new UserError("预下载文件缺失或校验失败，请重新下载");}
+         prepareCore(kind,archive,m);
+       }
+     }
+   }
+   if(op.equals("update")){
+     require(APP.equals(kind),"请先下载并校验新内核");
+
+     synchronized(installLock){
+       require(prefs().getString("pending","").isEmpty(),"请先完成上一次系统安装或取消等待");
        JSONObject m=new JSONObject(prefs().getString("meta."+kind,"{}"));
        require(localInfo(kind).optBoolean("available"),"请重新检查更新");
-       if(!APP.equals(kind))require(Core.abi().equals(m.optString("abi")),"架构已改变，请重新检查");
-       File archive=new File(app.getCacheDir(),APP.equals(kind)?"download.apk":"download.bin");
+       File archive=new File(app.getCacheDir(),"download.apk");
        try{
-        Downloads.fetch(m.getString("url"),"下载 "+kind,APP.equals(kind)?256L<<20:96L<<20,archive);
+        Downloads.fetch(m.getString("url"),"下载 "+kind,256L<<20,archive);
         Downloads.stage("校验下载文件 SHA-256");
         require(Downloads.sha(archive).equals(m.getString("sha")),"下载摘要不匹配，未安装");
-        if(APP.equals(kind))stageApp(archive,m.optLong("code"));
-        else prepareCore(kind,archive,m);
+        stageApp(archive,m.optLong("code"));
        }finally{archive.delete();}
      }
    }
    if(op.equals("reset")||op.equals("rollback")){
      require(!APP.equals(kind),"不支持降级安装应用");
-     activateSync(kind,op.equals("reset")?"":prefs().getString(kind+".prev",""));
+     synchronized(installLock){
+       require(prefs().getString("pending","").isEmpty(),"请先完成系统安装");
+       if(op.equals("rollback"))require(localInfo(kind).optBoolean("previous"),"暂无可回滚版本");
+       String current=version(kind);
+       String target=op.equals("reset")?"":prefs().getString(kind+".prev","");
+       try{activateSync(kind,target);}
+       catch(Exception e){info(kind,"切换未完成 · 当前 v"+version(kind)+" · "+Downloads.fault(e));throw e;}
+       if(Rules.newer(current,version(kind)))prefs().edit().putString(kind+".hold",current).apply();
+       else prefs().edit().remove(kind+".hold").apply();
+     }
    }
    if(op.equals("cancel")){
      synchronized(installLock){
        String pending=prefs().getString("pending","");
        if(!pending.isEmpty()){
          JSONObject pend=new JSONObject(pending);require(kind.equals(pend.getString("kind")),"其他更新正在安装");
-         try{pm().getPackageInstaller().abandonSession(pend.getInt("id"));}catch(Exception ignored){}
-         prefs().edit().remove("pending").apply();info(kind,"已取消等待，原配置保留");
+         PackageInstaller pi=pm().getPackageInstaller();
+         if(pi.getSessionInfo(pend.getInt("id"))!=null){
+           try{pi.abandonSession(pend.getInt("id"));}catch(Exception ex){throw new UserError("系统正在安装，暂时无法取消");}
+         }
+         SharedPreferences.Editor cancel=prefs().edit().remove("pending");
+         if(!APP.equals(kind)&&pend.has("ver"))cancel.putString(kind+".hold",pend.optString("ver"));
+         cancel.apply();info(kind,"已取消等待，原配置保留");
        }
      }
    }
@@ -185,13 +228,17 @@ final class Upgrades {
  }
  static void prepareCore(String kind,File archive,JSONObject meta)throws Exception{
    String active=prefs().getString(kind+".slot","");
-   String slot=(isX(kind)?"x":"m")+(active.endsWith("a")?"b":"a");
+   // Do not overwrite the last working external slot after a return to built-in.
+   String protect=active.isEmpty()?prefs().getString(kind+".prev",""):active;
+   String slot=(isX(kind)?"x":"m")+(protect.endsWith("a")?"b":"a");
+   require(app.getCacheDir().getUsableSpace()>(240L<<20),"解压和安装内核至少需要 240 MB 可用空间");
    File dir=app.getCacheDir(),bin=new File(dir,"core.bin"),temp=new File(dir,"slot-raw.apk"),apk=new File(dir,"slot-signed.apk");
    try{
      Downloads.stage("解压并核对 Android 架构");
      CorePack.extract(archive,bin,kind,Core.abi());
      Downloads.stage("生成仅包含官方内核的独立安装包");
-     CorePack.build(app.getAssets().open("cores/"+slot+".bin"),Core.abi(),kind,bin,temp,apk,CorePack.deviceKey());
+     try{CorePack.build(app.getAssets().open("cores/"+slot+".bin"),Core.abi(),kind,bin,temp,apk,CorePack.deviceKey());}
+     catch(Exception ex){throw new UserError("内核包生成或设备签名失败 · "+Downloads.fault(ex));}
      install(apk,obj("kind",kind,"pkg",CorePack.pkg(slot),"slot",slot,"sha",Downloads.sha(bin),"ver",meta.getString("latest")));
    }finally{bin.delete();temp.delete();apk.delete();}
  }
@@ -227,13 +274,21 @@ final class Upgrades {
      if(!ok)throw new UserError(error);
      if(!kind.equals(APP)){
        String slot=job.getString("slot");
-       require(prefs().edit().putString(slot+".ver",job.getString("ver")).putString(slot+".sha",job.getString("sha")).commit(),"保存内核版本失败");
+       verified.remove(slot);
+       SharedPreferences.Editor metadata=prefs().edit().putString(slot+".ver",job.getString("ver")).putString(slot+".sha",job.getString("sha"));
+       if(slot.equals(prefs().getString(kind+".prev","")))metadata.putString(kind+".prev","");
+       require(metadata.commit(),"保存内核版本失败");
        activate(kind,slot);
+       prefs().edit().remove(kind+".hold").apply();
+       CoreDownloads.clear(kind);
      }else{
        file("pending-update.apk").delete();
        info(APP,"应用更新完成");
      }
-   }catch(Throwable e){info(kind,"更新未启用，已保留原版本 · "+Downloads.fault(e));}
+   }catch(Throwable e){
+     if(!APP.equals(kind)&&job.has("ver"))prefs().edit().putString(kind+".hold",job.optString("ver")).apply();
+     info(kind,"更新未启用，已保留原版本 · "+Downloads.fault(e));
+   }
    finally{prefs().edit().remove("pending").apply();MainActivity a=MainActivity.current.get();if(a!=null)a.js("window.refreshUpdates?.()");}
  }
  static void recover(){
@@ -268,14 +323,20 @@ final class Upgrades {
    String old=prefs().getString(kind+".slot","");
    if(slot.equals(old))return;
    if(!slot.isEmpty())checkSlot(kind,slot);
-   info(kind,"安装完成，正在独立验证");
+   info(kind,"正在验证目标内核和当前配置");
    Core.trial.set(new String[]{kind,slot});
    try{
      String id="n-trial";
      JSONObject node=isX(kind)?obj("name",id,"xray",obj("protocol","blackhole","tag",id)):obj("name",id,"type","socks5","server","127.0.0.1","port",9);
      JSONObject cfg=obj("mode","rule","allow-lan",false,"bind-address","127.0.0.1","proxies",new JSONArray().put(node),"rules",new JSONArray().put("MATCH,REJECT"));
      Core c=new Core(obj("cfg",cfg),true);
-     try{require(c.ok()&&(!isX(kind)||c.xray!=null&&c.xray.isAlive()),"新内核未就绪");}
+     try{
+       require(c.ok()&&(!isX(kind)||c.xray!=null&&c.xray.isAlive()),"新内核未就绪");
+       if(!isX(kind)){
+         String actual=c.get("/version").optString("version").replaceFirst("^v","");
+         require(actual.equals(c.mihomoVersion),"内核实际版本不符，请重新检查");
+       }
+     }
      finally{c.close();}
      Core live=Tunnel.live;
      if(live!=null){
@@ -285,13 +346,17 @@ final class Upgrades {
    }finally{Core.trial.remove();}
    Tunnel service=Tunnel.service;
    boolean running=service!=null&&Tunnel.active();
-   require(prefs().edit().putString(kind+".slot",slot).putString(kind+".prev",old).commit(),"内核选择保存失败");
+   String prior=prefs().getString(kind+".prev",null);
+   if(!prefs().edit().putString(kind+".slot",slot).putString(kind+".prev",old).commit()){
+     prefs().edit().putString(kind+".slot",old).putString(kind+".prev",prior).apply();
+     throw new UserError("内核选择保存失败");
+   }
    try{
      if(running&&(!isX(kind)||Tunnel.live.xray!=null)){
        service.release();service.connect();
      }
    }catch(Throwable e){
-     prefs().edit().putString(kind+".slot",old).putString(kind+".prev",slot).commit();
+     prefs().edit().putString(kind+".slot",old).putString(kind+".prev",prior).commit();
      try{service.release();service.connect();}catch(Throwable bad){service.finish();throw new UserError("已还原旧内核，自动重新连接失败");}
      throw new UserError("启动失败，已恢复旧内核和连接："+Downloads.fault(e));
    }

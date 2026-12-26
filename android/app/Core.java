@@ -106,7 +106,9 @@ final class Core {
  Process spawn(String kind,JSONObject data)throws Exception{
     String[] override=trial.get();
     File exe=override!=null&&kind.equals(override[0])?(override[1].isEmpty()?new File(lib(kind)):Upgrades.checkSlot(kind,override[1])):Upgrades.binary(kind);
-    if("mihomo".equals(kind))mihomoVersion=Upgrades.version(kind);else xrayVersion=Upgrades.version(kind);
+    String version=override!=null&&kind.equals(override[0])?
+      (override[1].isEmpty()?Upgrades.base(kind):prefs().getString(override[1]+".ver","")):Upgrades.version(kind);
+    if("mihomo".equals(kind))mihomoVersion=version;else xrayVersion=version;
     String name=kind.equals("mihomo")?"Mihomo":"Xray";
     require(exe.isFile(),name+" · "+abi()+" · 安装包缺少对应内核");
     require(exe.canExecute(),name+" · "+abi()+" · 系统未授予内核执行权限");

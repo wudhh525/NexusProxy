@@ -164,6 +164,20 @@ button.phonePower{border-radius:50%;width:62px;height:62px;background:white;colo
 .appRoutes,.releaseItem,.resultLine{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;overflow-wrap:anywhere}
 .appRoutes,.releaseItem{border-top:1px solid var(--border);padding:16px 0}
 .releaseItem .row{flex-wrap:wrap}
+.coreHub{display:grid;gap:10px;background:var(--fade);padding:14px;border:1px solid var(--border);border-radius:16px;margin:12px 0 18px}
+.coreHub .primary{width:100%;min-height:44px}
+.coreHub small,.releaseItem small{line-height:1.55}
+.coreVersions{display:grid;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;padding:12px 0;border-radius:12px;background:var(--fade)}
+.coreVersions span{display:grid;gap:5px;padding:0 8px;text-align:center}
+.coreVersions span+span{border-left:1px solid var(--border)}
+.coreVersions small{font-size:12px}
+.coreVersions b{font-size:14px;font-variant-numeric:tabular-nums}
+.coreBtns button{flex:1;min-height:42px;min-width:fit-content}
+.coreTransfer progress{width:100%;height:7px;accent-color:var(--brand)}
+.coreTransfer .space small{overflow-wrap:anywhere}
+.coreTransfer button{flex:none}
+.releaseItem details>button{margin:10px 0 0}
+.releaseItem input[type=password]{width:100%;min-width:0}
 .appRoutes summary,.releaseItem summary{color:var(--brand);cursor:pointer;padding:10px 0;font-size:14px}
 .releaseItem pre{max-height:200px;overflow:auto;white-space:pre-wrap;font-size:12px;color:var(--sub);line-height:1.55}
 .appRoutes input[type=search],.releaseItem input[type=url]{width:100%;margin:6px 0}
