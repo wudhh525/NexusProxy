@@ -5,7 +5,7 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 | 平台 | 版本 | 网络接入 | 安装包选择 |
 | --- | --- | --- | --- |
 | Windows x64 | 0.5.14 | 系统代理或本地端口 | [安装版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-Setup-x64.exe) · [便携版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-x64.exe) |
-| Android 10 及以上 | 0.7.3 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.3/NexusProxy-0.7.3-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.3/NexusProxy-0.7.3-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.3) |
+| Android 10 及以上 | 0.7.4 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.4/NexusProxy-0.7.4-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.4/NexusProxy-0.7.4-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.4) |
 
 [版本记录](CHANGELOG.md) · [发布页](https://github.com/wudhh525/NexusProxy/releases)
 
@@ -17,6 +17,8 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 4. Android 选择「分流 → 绕过大陆」后，可在「诊断 → 分流诊断 → 实测出口」查看国内域名、国内 IP 和境外域名的实际出口。切换路由模式只影响新连接。
 5. Android 在「设置 → 内核」一键更新，系统会逐个请求安装确认。arm64-v8a 和 x86_64 支持双内核，32 位设备只更新 Mihomo。也可先联网检查版本，再导入与该版本及架构对应的官方压缩包。
 6. 更新后可在各内核卡片上「回滚内核」，包括首次升级回到内置版。回滚后不自动重装该版本；若新版仍在设备上，可直接「切回新版」。切换正在使用的内核会短暂重连。
+7. Android「分流 → 绕过大陆」默认在国内 IP 复核时用系统或国内 DNS 解析未分类域名，境外库命中的域名仍交给主线路。希望未分类域名也通过代理查询时，选「代理复核」。如遇图片白屏，可断开后选「国内真实 IP」（需要内核 DNS），再连接。此选项下国内 DNS 仍本地解析，切全局后新连接走代理。
+8. 「诊断 → 分流诊断 → 测抖音」显示公开服务和图片域名的实际出口，并读取一张小图标。它不登录账号，也不读取评论；HTTP 403 / 404 只表示收到响应。
 
 ## 代码与构建
 

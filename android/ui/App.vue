@@ -136,6 +136,7 @@ const p = reactive<Prefs>({
   ipv6: true,
   autoLocation: true,
   chinaRules: true,
+  cnLookup: "local",
   aiTarget: "NEXUS",
   aiBackup: "",
   aiHealth: "chatgpt.com",
@@ -673,6 +674,7 @@ function config(
     interval: p.interval,
     tolerance: p.tolerance,
     chinaRules: p.chinaRules,
+    cnLookup:p.cnLookup,
     aiTarget: p.aiTarget,
     aiBackup: p.aiBackup,
     aiHealth: p.aiHealth,
@@ -1707,6 +1709,7 @@ watch(
     p.unmatched,
     p.autoLocation,
     p.chinaRules,
+    p.cnLookup,
     p.aiTarget,
     p.aiBackup,
     p.aiHealth,
@@ -1833,13 +1836,14 @@ function routeLabel(rule:string){
 function progressLabel(v:Obj){
   return v.step+(v.size?" · "+size(v.size)+(v.total>0?" / "+size(v.total)+" ("+Math.floor(100*v.size/v.total)+"%)":""):"")
 }
-async function runRoutes(){
+const routeDouyin=ref(false);
+async function runRoutes(douyin=false){
   if(!running.value||routeBusy.value)return;
   const epoch=revision,route=routeRevision;
-  routeBusy.value=true;routeResults.value=[];
+  routeBusy.value=true;routeResults.value=[];routeDouyin.value=douyin;
   const sink=new Channel<Obj>();
   sink.onmessage=v=>{if(epoch===revision&&route===routeRevision)routeResults.value.push(v)};
-  try{await api("routeTest",null,sink)}catch(e){if(epoch===revision&&route===routeRevision)warn(e)}
+  try{await api("routeTest",douyin?"douyin":"default",sink)}catch(e){if(epoch===revision&&route===routeRevision)warn(e)}
   finally{routeBusy.value=false}
 }
 const pack = ref<Obj>({}),
@@ -2826,8 +2830,16 @@ onMounted(async () => {
                     ? "规则已更换，断开再连接后生效。"
                     : p.unmatched==="DIRECT"?"未匹配流量直连，不启用境外域名库。"
                     : "国内域名、已知国内 IP 直连，已知境外域名走主线路；其余域名解析后按国内 IP 库复核。"
-            }}更新从 GitHub 拉取，不覆盖手动规则。</small
-          >
+            }}更新从 GitHub 拉取，不覆盖手动规则。</small>
+          <div class="setting" v-if="p.chinaRules&&p.unmatched!=='DIRECT'">
+            <div>国内 IP 复核<small>断开后可修改。已知境外域名仍走代理。</small></div>
+            <select v-model="p.cnLookup" :disabled="locked" aria-label="国内 IP 复核">
+              <option value="local">本地复核</option>
+              <option value="real" :disabled="!p.system||p.dnsMode==='mapped'">国内真实 IP</option>
+              <option value="proxy">代理复核</option>
+            </select>
+          </div>
+          <small v-if="p.chinaRules&&p.unmatched!=='DIRECT'">{{p.cnLookup==="proxy"?"未分类域名通过代理 DNS 复核，依赖节点可用性。":"未分类域名可能交给系统或国内 DNS 解析，命中国内 IP 才直连。如不希望本地查询未分类域名，可选代理复核。"}}{{p.cnLookup==="real"?(p.system&&p.dnsMode!=="mapped"?" 国内域名返回真实 IP，适合图片加载异常；切换全局后国内 DNS 仍在本地解析，连接走代理。":" 当前 DNS 不支持真实 IP，使用本地复核。"):""}}</small>
         </div>
         <div class="notice">
           <Info />{{
@@ -3026,17 +3038,24 @@ onMounted(async () => {
           </div>
         </div>
         <div class="card options">
-          <div class="space"><h2><Route/>分流诊断</h2><button class="light" :disabled="!running||routeBusy||!!busy" @click="runRoutes">{{routeBusy?"测试中…":"实测出口"}}</button></div>
+          <div class="space"><h2><Route/>分流诊断</h2>
+            <div class="row">
+              <button class="light" :disabled="!running||routeBusy||!!busy" @click="runRoutes(true)">{{routeBusy&&routeDouyin?"测试中…":"测抖音"}}</button>
+              <button class="light" :disabled="!running||routeBusy||!!busy" @click="runRoutes()">{{routeBusy&&!routeDouyin?"测试中…":"实测出口"}}</button>
+            </div>
+          </div>
           <small v-if="running">{{p.mode==="direct"?"直连 · 所有目标":p.mode==="all"?"全局 · 仅局域网和本地直连":p.chinaRules?"规则 · 国内直连已开启":"规则 · 未启用国内直连"}} · 未匹配{{p.mode==="direct"?"直连":p.mode==="all"?"走代理":nameOf(p.unmatched)}}</small>
           <small v-if="stats.ruleCounts">内核已加载：{{Object.entries(stats.ruleCounts).map(([k,n])=>k+" "+n).join(" / ")||"未引用规则集"}}</small>
           <div v-for="r in routeResults" class="resultLine">
             <div class="space"><b>{{r.host}}</b><b :class="{good:r.exit==='DIRECT',blue:r.exit==='PROXY'}">{{r.exit||"未获取出口"}}</b></div>
             <small>{{routeLabel(r.rule)}} {{r.http?" · HTTP "+r.http:""}}</small>
             <small v-if="r.ip&&!r.literal">目标 IP · {{r.ip}}</small>
-            <small>{{r.literal?"直接测 IP":r.dns==null?"按域名请求":"虚拟 DNS "+r.dns+" ms"}} · 建连含 TLS {{r.connect==null?"—":r.connect+" ms"}}</small>
+            <small>{{r.literal?"直接测 IP":r.dns==null?"按域名请求":(r.virtual?"虚拟 DNS ":"DNS ")+r.dns+" ms"}} · 建连含 TLS {{r.connect==null?"—":r.connect+" ms"}}</small>
+            <small v-if="r.imageBytes" class="good">已收到并核对图标 · {{size(r.imageBytes)}}</small>
             <small class="bad" v-if="r.error">{{r.error}}</small>
           </div>
-          <small>通过当前 SOCKS 入口访问百度、QQ、223.5.5.5 和 Cloudflare，不携带账号。IP 测试只看出口，HTTP 404 也表示已收到响应。DNS 为虚拟地址应答时间，不是上游解析耗时。下方实时连接按内核实际命中显示。</small>
+          <small v-if="routeDouyin">通过当前线路请求抖音服务和图片域名，并下载一张公开小图标，不读取账号。403 / 404 只表示服务器有响应，不代表评论或头像加载成功。若仍白图，断开后可在「分流」试用「国内真实 IP」。</small>
+          <small v-else>通过当前 SOCKS 入口访问百度、QQ、223.5.5.5 和 Cloudflare，不携带账号。IP 测试只看出口，HTTP 404 也表示已收到响应。虚拟 DNS 只计本地应答，不含上游解析。下方实时连接按内核实际命中显示。</small>
         </div>
         <div class="card options aiPanel">
           <div class="space">
@@ -3232,7 +3251,7 @@ onMounted(async () => {
             连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.3 · Android {{abi}}</span
+            <span>NexusProxy 0.7.4 · Android {{abi}}</span
             ><button
               class="link"
               @click="

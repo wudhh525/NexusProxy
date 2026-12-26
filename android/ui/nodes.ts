@@ -58,6 +58,7 @@ export type Prefs = {
   aiHealth: string;
   globalAI: boolean;
   chinaRules: boolean;
+  cnLookup:"local"|"proxy"|"real";
   autoCheck:boolean;autoCore:boolean;checkedAt:number;
   autoRules:boolean;autoSubs:boolean;rulesAt:number;subsAt:number;
   hotkeys: string[];

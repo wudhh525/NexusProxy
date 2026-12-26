@@ -11,12 +11,42 @@ final class LocalDns {
         if (!ok) throw new IOException("Local DNS reply");
     }
     static void verify(int port, String secret) throws IOException {
-        query(port,secret,"nexus.test");
+        byte[] addr=query(port,secret,"nexus.test").getAddress();
+        valid((addr[0]&255)==198&&(addr[1]&255)==18);
+    }
+    private static int word(byte[] b,int p)throws IOException {
+        valid(p>=0&&p+2<=b.length);
+        return ((b[p]&255)<<8)|(b[p+1]&255);
+    }
+    private static int skipName(byte[] b,int p)throws IOException {
+        while(p<b.length){
+            int n=b[p++]&255;
+            if(n==0)return p;
+            if((n&192)==192){valid(p<b.length);return p+1;}
+            valid(n<=63&&p+n<b.length);
+            p+=n;
+        }
+        throw new IOException("Truncated DNS name");
+    }
+    // Domestic real-IP answers can include CNAMEs, multiple A records and OPT.
+    // Never interpret the last four bytes of an arbitrary DNS packet as an IP.
+    static InetAddress firstA(byte[] b)throws IOException {
+        valid(b.length>=12&&word(b,0)==0x4e58&&(word(b,2)&0x820f)==0x8000&&word(b,4)==1);
+        int p=skipName(b,12)+4;
+        for(int i=0;i<word(b,6);i++){
+            p=skipName(b,p);
+            int size=word(b,p+8);
+            valid(p+10+size<=b.length);
+            if(word(b,p)==1&&word(b,p+2)==1&&size==4)
+                return InetAddress.getByAddress(java.util.Arrays.copyOfRange(b,p+10,p+14));
+            p+=10+size;
+        }
+        throw new IOException("No IPv4 DNS answer");
     }
     static InetAddress query(int port,String secret,String host) throws IOException {
         try (Socket s = new Socket(Proxy.NO_PROXY)) {
             s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
-            s.setSoTimeout(2200);
+            s.setSoTimeout("nexus.test".equals(host)?2200:5500);
             DataInputStream in = new DataInputStream(s.getInputStream());
             DataOutputStream out = new DataOutputStream(s.getOutputStream());
             s.setTcpNoDelay(true);
@@ -45,12 +75,9 @@ final class LocalDns {
             byte[] query=q.toByteArray();
             out.writeShort(query.length); out.write(query);
             int len=in.readUnsignedShort();
-            valid(len>=query.length+16 && len<=4096);
+            valid(len>=12&&len<=8192);
             byte[] reply=new byte[len];in.readFully(reply);
-            valid(reply[0]==0x4e && reply[1]==0x58 && (reply[2]&128)!=0 &&
-                  (reply[3]&15)==0 && reply[7]!=0 &&
-                  (reply[len-4]&255)==198 && (reply[len-3]&255)==18);
-            return InetAddress.getByAddress(java.util.Arrays.copyOfRange(reply,len-4,len));
+            return firstA(reply);
         }
     }
 }

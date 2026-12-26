@@ -46,6 +46,37 @@ final class Core {
    p.put("World-Domain",obj("type","file","behavior","domain","format","mrs","path","./world.mrs"));
    rules.put(last,"RULE-SET,World-Domain,NEXUS").put("RULE-SET,CN-IP,DIRECT").put("MATCH,NEXUS");
  }
+ // Apply to the final per-run copy, including plans restored by the tile/boot service.
+ // CN-IP needs a local view of unclassified CDN names. Using only remote DoH
+ // here makes rule selection itself depend on the node being healthy.
+ static void mainlandDns(JSONObject cfg,JSONObject plan)throws Exception{
+   JSONObject providers=cfg.optJSONObject("rule-providers");
+   if(providers==null||!providers.has("CN-IP")||!providers.has("CN-Domain")||!providers.has("World-Domain"))return;
+   JSONObject dns=cfg.getJSONObject("dns"),policy=dns.getJSONObject("nameserver-policy");
+   String lookup=plan.optString("cnLookup","local");
+   if("proxy".equals(lookup))return;
+   JSONArray remote=dns.getJSONArray("nameserver"),domestic=dns.getJSONArray("direct-nameserver");
+   policy.put("rule-set:World-Domain",remote);
+   if(providers.has("AI-World"))policy.put("rule-set:AI-World",remote);
+   dns.put("nameserver",domestic);
+   // HTTPDNS and cached IPs can arrive without a mapped host. Only inspect
+   // configured HTTP/TLS/QUIC ports and never replace the application's target.
+   JSONObject sniff=cfg.optJSONObject("sniffer");
+   if(sniff!=null)sniff.put("parse-pure-ip",true).put("override-destination",false);
+   if(!"real".equals(lookup)||!plan.optBoolean("coreDns"))return;
+   // Preserve domain identity for explicit proxy/reject decisions, even when
+   // several domains share one CDN IP. The rest of the world stays on fake IPs.
+   JSONArray filter=new JSONArray(),rules=cfg.getJSONArray("rules");
+   for(int i=0;i<rules.length();i++){
+     String r=rules.getString(i);
+     if(r.equals("RULE-SET,CN-Domain,DIRECT"))break;
+     if((r.startsWith("DOMAIN,")||r.startsWith("DOMAIN-SUFFIX,")||r.startsWith("DOMAIN-KEYWORD,"))&&!r.endsWith(",DIRECT"))
+       filter.put(r.substring(0,r.lastIndexOf(',')+1)+"fake-ip");
+   }
+   if(providers.has("AI-World"))filter.put("RULE-SET,AI-World,fake-ip");
+   filter.put("RULE-SET,CN-Domain,real-ip").put("MATCH,fake-ip");
+   dns.put("fake-ip-filter-mode","rule").put("fake-ip-filter",filter);
+ }
  volatile JSONObject counts=new JSONObject();
  final boolean real,initial;
  final File dir;
@@ -177,6 +208,7 @@ final class Core {
    dir=new File(app.getCacheDir(),"run-"+token());require(dir.mkdirs(),"无法创建内核目录");
    try{
      JSONObject cfg=new JSONObject(plan.getJSONObject("cfg").toString());
+     if(!test&&plan.optBoolean("gateGlobal"))mainlandDns(cfg,plan);
      if(validateDir!=null)for(String name:Rules.names){
        File src=new File(validateDir,name+".mrs");
        write(new File(dir,src.getName()),read(new FileInputStream(src),10<<20));
@@ -395,7 +427,7 @@ final class Core {
    case "network":return Net.network();
    case "selfTest":return selfTest(d);
    case "kernel":try{return Upgrades.kernel(d);}catch(Throwable e){throw new UserError("更新："+Downloads.fault(e));}
-   case "routeTest":return RouteTest.run(need(Tunnel.live));
+   case "routeTest":return RouteTest.run(need(Tunnel.live),"douyin".equals(s));
    case "rulepack":return Rules.action(s);
    case "rulesLicense":return asset("rules/LICENSE");
    case "xlicense":return asset("xray-LICENSE.txt");
@@ -407,7 +439,7 @@ final class Core {
  }
  static String resumeKey(JSONObject d)throws Exception{
   JSONArray key=new JSONArray(),nodes=d.optJSONArray("nodes");
-  for(String k:"system port mtu ipv6 exclude includeApps onlyApps dnsMode chinaRules globalAI aiTarget aiBackup aiHealth mode engine rules unmatched hyMtu policy selected interval tolerance".split(" "))key.put(d.opt(k));
+  for(String k:"system port mtu ipv6 exclude includeApps onlyApps dnsMode chinaRules cnLookup globalAI aiTarget aiBackup aiHealth mode engine rules unmatched hyMtu policy selected interval tolerance".split(" "))key.put(d.opt(k));
   if(nodes!=null)for(int i=0;i<nodes.length();i++){
    JSONObject n=nodes.getJSONObject(i);key.put(n.opt("id"));key.put(n.opt("cfg"));
   }

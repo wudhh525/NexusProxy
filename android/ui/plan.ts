@@ -141,5 +141,5 @@ export function plan(d:Obj,probe:boolean){
   if(coreDns&&d.ipv6)cfg.dns['fake-ip-range6']='fd77:6e78:7072::1/64'
   cfg.sniffer={enable:true,'force-dns-mapping':false,'parse-pure-ip':false,'override-destination':false,sniff:{HTTP:{ports:[80,'8080-8880']},TLS:{ports:[443,8443]},QUIC:{ports:[443,8443]}}}
  }else cfg.rules=ids.map(id=>'IN-USER,'+id+','+id).concat('MATCH,REJECT')
- return {cfg,threeModes:!probe,gateGlobal:!probe,coreDns,policy:d.policy,ipv6:d.ipv6,system:d.system,port:d.port,mode:d.mode,keepAlive:d.keepAlive,backup:!!d.aiBackup,mtu:d.mtu,onlyApps:d.onlyApps,exclude:d.exclude,realDelay:d.realDelay,selected:d.selected,quality:d.quality,extra:d.extra}
+ return {cfg,cnLookup:d.cnLookup||"local",threeModes:!probe,gateGlobal:!probe,coreDns,policy:d.policy,ipv6:d.ipv6,system:d.system,port:d.port,mode:d.mode,keepAlive:d.keepAlive,backup:!!d.aiBackup,mtu:d.mtu,onlyApps:d.onlyApps,exclude:d.exclude,realDelay:d.realDelay,selected:d.selected,quality:d.quality,extra:d.extra}
 }

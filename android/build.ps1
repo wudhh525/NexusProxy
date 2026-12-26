@@ -55,7 +55,7 @@ python bundle.py
 if($LASTEXITCODE){exit 1}
 & "$bt/zipalign.exe" -f -P 16 4 bin/unsigned.apk bin/aligned.apk
 if($LASTEXITCODE){exit 1}
-$apk='bin/NexusProxy-0.7.3-android-universal.apk'
+$apk='bin/NexusProxy-0.7.4-android-universal.apk'
 New-Item -ItemType Directory -Force signing | Out-Null
 try {
   if(!(Test-Path signing/pass.dpapi) -or !(Test-Path signing/release.p12)){throw 'Missing original release signing credentials. Refusing to create a different identity.'}
@@ -66,7 +66,7 @@ try {
     & "$bt/zipalign.exe" -f -P 16 4 "bin/unsigned-$arch.apk" bin/aligned.apk
     if($LASTEXITCODE){exit 1}
   }
-  $apk="bin/NexusProxy-0.7.3-android-$arch.apk"
+  $apk="bin/NexusProxy-0.7.4-android-$arch.apk"
   java -jar "$bt/lib/apksigner.jar" sign --ks signing/release.p12 --ks-key-alias nexus --ks-pass env:NEXUS_STOREPASS --v4-signing-enabled false --out $apk bin/aligned.apk
   if($LASTEXITCODE){exit 1}
 java -jar "$bt/lib/apksigner.jar" verify --verbose --print-certs $apk
