@@ -5,7 +5,7 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 | 平台 | 版本 | 网络接入 | 安装包选择 |
 | --- | --- | --- | --- |
 | Windows x64 | 0.5.14 | 系统代理或本地端口 | [安装版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-Setup-x64.exe) · [便携版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-x64.exe) |
-| Android 10 及以上 | 0.7.1 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.13-android-0.7.1/NexusProxy-0.7.1-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.13-android-0.7.1/NexusProxy-0.7.1-android-universal.apk) |
+| Android 10 及以上 | 0.7.2 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.2/NexusProxy-0.7.2-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.2/NexusProxy-0.7.2-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.2) |
 
 [版本记录](CHANGELOG.md) · [发布页](https://github.com/wudhh525/NexusProxy/releases)
 
@@ -14,6 +14,7 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 1. 在节点中心导入自己的节点或订阅，使用延迟测试确认可用性。下载测试会实际消耗流量。
 2. 选择节点和路由模式。Windows 开启系统代理，Android 首次使用时确认系统 VPN 授权。
 3. Android 白名单只接管勾选应用，黑名单不接管勾选应用。进入 VPN 的流量再按路由规则处理。
+4. Android 选择「分流 → 绕过大陆」后，可在「诊断 → 分流诊断 → 实测出口」查看国内域名、国内 IP 和境外域名的实际出口。切换路由模式只影响新连接。
 
 ## 代码与构建
 

@@ -21,6 +21,31 @@ final class Core {
  final JSONObject plan;
  final String secret=token(),base;
  volatile String revision="";
+ volatile long routeEpoch;
+ FutureTask<JSONObject> liveTest;
+ long testLink,testRoute,testTime;
+ void routingChanged(){
+   long epoch=++routeEpoch; // select, routeMode and rule commits run on serial
+   Tunnel t=Tunnel.service;
+   if(t!=null&&Tunnel.live==this&&!t.lost)t.pathState="";
+   pool.execute(()->{
+     if(Tunnel.live==this&&routeEpoch==epoch)try{send("POST","/cache/dns/flush",obj());}catch(Exception ignored){}
+   });
+ }
+ // The quick tile and boot service restore an encrypted, precompiled plan.
+ // Only migrate the exact previous domestic tail, never user-authored rules.
+ static void upgradePlan(JSONObject plan)throws Exception{
+   if(!plan.optBoolean("gateGlobal"))return;
+   JSONObject cfg=plan.getJSONObject("cfg"),p=cfg.optJSONObject("rule-providers");
+   cfg.put("tcp-concurrent",plan.optBoolean("ipv6"));
+   if(p==null||p.has("World-Domain")||!p.has("CN-Domain")||!p.has("CN-IP"))return;
+   JSONArray rules=cfg.getJSONArray("rules");int last=rules.length()-1;
+   if(last<2||!"MATCH,NEXUS".equals(rules.optString(last))||
+       !"RULE-SET,CN-IP,DIRECT,no-resolve".equals(rules.optString(last-1))||
+       !"RULE-SET,CN-Domain,DIRECT".equals(rules.optString(last-2)))return;
+   p.put("World-Domain",obj("type","file","behavior","domain","format","mrs","path","./world.mrs"));
+   rules.put(last,"RULE-SET,World-Domain,NEXUS").put("RULE-SET,CN-IP,DIRECT").put("MATCH,NEXUS");
+ }
  volatile JSONObject counts=new JSONObject();
  final boolean real,initial;
  final File dir;
@@ -154,7 +179,8 @@ final class Core {
        File src=new File(validateDir,name+".mrs");
        write(new File(dir,src.getName()),read(new FileInputStream(src),10<<20));
      }
-     revision=test?"":Rules.copy(dir,cfg.optJSONObject("rule-providers"));
+     JSONObject mounted=test?null:Rules.copy(dir,cfg.optJSONObject("rule-providers"));
+     if(mounted!=null)revision=mounted.getString("rev");
      JSONArray arr=cfg.getJSONArray("proxies"),in=new JSONArray(),out=new JSONArray(),rules=new JSONArray(),auth=new JSONArray();
      out.put(obj("tag","reject","protocol","blackhole"));int first=0;
      for(int i=0;i<arr.length();i++){
@@ -181,7 +207,7 @@ final class Core {
      if(isolated)cfg.put("authentication",auth).put("skip-auth-prefixes",new JSONArray());
      mihomo=spawn("mihomo",cfg);if(first!=0)waitPort(xray,first);waitPort(mihomo,port);waitPort(mihomo,ctlPort);get("/version");
      if(!test&&plan.optBoolean("gateGlobal")){
-       counts=Rules.counts(this,cfg.optJSONObject("rule-providers"));
+       counts=Rules.counts(this,cfg.optJSONObject("rule-providers"),mounted,null);
        applyMode(plan.optString("mode"));
      }
    }catch(Throwable e){close();throw e;}
@@ -225,8 +251,21 @@ final class Core {
  }
  void change(String op,String val)throws Exception{
    if(op.equals("select")){
-    require(ids.contains(val),"节点不存在");send("PUT","/proxies/NEXUS",obj("name",val));
-    require(get("/proxies/NEXUS").getString("now").equals(val),"节点切换失败");
+    require(ids.contains(val),"节点不存在");
+    require("select".equals(plan.optString("policy")),"自动策略下不能手动切换节点");
+    String before=get("/proxies/NEXUS").getString("now");
+    if(!val.equals(before)){
+      try{
+        send("PUT","/proxies/NEXUS",obj("name",val));
+        require(val.equals(get("/proxies/NEXUS").getString("now")),"节点切换未生效");
+      }catch(Exception failure){
+        try{
+          send("PUT","/proxies/NEXUS",obj("name",before));
+          require(before.equals(get("/proxies/NEXUS").getString("now")),"节点回读失败");
+        }catch(Exception bad){throw new UserError("无法确认当前节点，请断开后重连");}
+        throw new UserError("已恢复原节点 · "+error(failure));
+      }
+    }
     JSONArray a=plan.getJSONObject("cfg").getJSONArray("proxy-groups").getJSONObject(0).getJSONArray("proxies");
     for(int i=0;i<a.length();i++)if(a.getString(i).equals(val)){a.put(i,a.getString(0));a.put(0,val);break;}
     plan.put("selected",val);
@@ -246,8 +285,7 @@ final class Core {
     }
     plan.put("mode",val);
    }
-   Tunnel t=Tunnel.service;
-   if(t!=null&&!t.lost)t.pathState="";
+   routingChanged();
    try{save("last",plan);}catch(Exception e){new android.util.AtomicFile(file("last")).delete();Tunnel.issue="切换已生效，但无法保存开机恢复配置";}
  }
  static String targetIp(JSONObject x,JSONObject m){
@@ -273,7 +311,7 @@ final class Core {
    }
    String issue=Tunnel.issue;Tunnel.issue="";
    require(Tunnel.live==this,"代理状态已变化");
-   return obj("path",service==null?"":service.pathState,"link",service==null?0:service.linkEpoch,"running",true,"generation",Tunnel.generation,"elapsedMs",now()-Tunnel.started,"mode",plan.optString("mode"),"error",issue,"ruleCounts",counts,"rulesRevision",revision,"system",vpn.optBoolean("active"),"vpn",vpn,"now","select".equals(plan.optString("policy"))?plan.optString("selected"):get("/proxies/NEXUS").getString("now"),"aiNow",plan.optBoolean("backup")?get("/proxies/AI-FAILOVER").optString("now"):"","versions",obj("mihomo",mihomoVersion,"xray",xray==null?"":xrayVersion),"down",vpn.optLong("downloadBytes",stats.optLong("downloadTotal")),"up",vpn.optLong("uploadBytes",stats.optLong("uploadTotal")),"count",all==null?0:all.length(),"rows",rows,"ai",ai);
+   return obj("path",service==null?"":service.pathState,"link",service==null?0:service.linkEpoch,"routeEpoch",routeEpoch,"running",true,"generation",Tunnel.generation,"elapsedMs",now()-Tunnel.started,"mode",plan.optString("mode"),"error",issue,"ruleCounts",counts,"rulesRevision",revision,"system",vpn.optBoolean("active"),"vpn",vpn,"now","select".equals(plan.optString("policy"))?plan.optString("selected"):get("/proxies/NEXUS").getString("now"),"aiNow",plan.optBoolean("backup")?get("/proxies/AI-FAILOVER").optString("now"):"","versions",obj("mihomo",mihomoVersion,"xray",xray==null?"":xrayVersion),"down",vpn.optLong("downloadBytes",stats.optLong("downloadTotal")),"up",vpn.optLong("uploadBytes",stats.optLong("uploadTotal")),"count",all==null?0:all.length(),"rows",rows,"ai",ai);
  }
  OkHttpClient via(String id)throws Exception{
    OkHttpClient.Builder b=direct.newBuilder().connectionPool(new ConnectionPool(2,25,TimeUnit.SECONDS)).proxy(new Proxy(Proxy.Type.HTTP,new InetSocketAddress("127.0.0.1",port))).followRedirects(false).retryOnConnectionFailure(false);
@@ -304,9 +342,13 @@ final class Core {
    case "probe":synchronized(probeLock){if(probe!=null){probe.close();probe=null;}cancel=false;progress.set(0);probe=new Core(d,true);return null;}
    case "end":synchronized(probeLock){if(probe!=null){probe.close();probe=null;}return null;}
    case "check":{
-     Core c=need(Tunnel.live);JSONObject r=Net.checkLive(c);
+     Core c=need(Tunnel.live);
      Tunnel t=Tunnel.service;
-     if(t!=null&&c==Tunnel.live&&!t.lost&&r.optLong("ms")>0)t.pathState="";
+     require(t!=null&&!t.lost,"等待网络恢复");
+     long link=t.linkEpoch,route=c.routeEpoch;
+     JSONObject r=Net.checkLive(c,Boolean.TRUE.equals(value));
+     require(t==Tunnel.service&&c==Tunnel.live&&!t.lost&&link==t.linkEpoch&&route==c.routeEpoch,"网络或线路已变化，请重新验证");
+     if(r.optLong("ms")>0)t.pathState="";
      return r;
    }
    case "delay":return Net.delay(need(probe),s,false);

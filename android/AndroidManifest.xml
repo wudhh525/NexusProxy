@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.nexusproxy.mobile" android:versionCode="81" android:versionName="0.7.1">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.nexusproxy.mobile" android:versionCode="82" android:versionName="0.7.2">
 <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
 <uses-permission android:name="android.permission.INTERNET"/>
 <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>

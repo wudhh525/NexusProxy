@@ -8,7 +8,7 @@ import java.util.concurrent.*;
 import org.json.*;
 class Net {
  static final String PING="https://www.gstatic.com/generate_204";
- static Request request(String url){return new Request.Builder().url(url).header("User-Agent","NexusProxy/0.7.1 Android").header("Cache-Control","no-cache").build();}
+ static Request request(String url){return new Request.Builder().url(url).header("User-Agent","NexusProxy/0.7.2 Android").header("Cache-Control","no-cache").build();}
  static JSONObject subscription(JSONObject d)throws Exception{
   String url=d.getString("url"),tag=d.optString("etag");
   HttpUrl u=HttpUrl.parse(url);require(u!=null&&u.isHttps()&&u.username().isEmpty()&&u.password().isEmpty(),"订阅仅允许 HTTPS 链接");
@@ -32,7 +32,9 @@ class Net {
   JSONObject status=obj("kind","当前网络","known",false);
   try{
    android.net.ConnectivityManager cm=app.getSystemService(android.net.ConnectivityManager.class);
-   android.net.Network net=cm.getActiveNetwork();
+   Tunnel t=Tunnel.service;
+   android.net.Network net=t==null?null:t.underlying;
+   if(net==null&&(t==null||!t.lost))net=cm.getActiveNetwork();
    if(net==null)return status.put("kind","无可用网络");
    android.net.NetworkCapabilities caps=cm.getNetworkCapabilities(net);
    android.net.LinkProperties props=cm.getLinkProperties(net);
@@ -44,7 +46,7 @@ class Net {
    }
    for(android.net.RouteInfo r:props.getRoutes())
     if(r.isDefaultRoute()&&r.getDestination().getAddress() instanceof java.net.Inet6Address)route=true;
-   return obj("metered",cm.isActiveNetworkMetered(),"kind",caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)?"Wi-Fi":caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)?"移动数据":"当前网络","known",true,"v6",addr&&route);
+   return obj("metered",!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED),"kind",caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)?"Wi-Fi":caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)?"移动数据":"当前网络","known",true,"v6",addr&&route);
   }catch(RuntimeException ignored){return status;}
  }
  static String failure(Core c,String id,Exception e)throws Exception{
@@ -56,12 +58,52 @@ class Net {
  static void checkDns(Core c,boolean isolated)throws Exception{
   LocalDns.verify(c.port,isolated?c.secret:null);
  }
- // Probe the live SOCKS inbound, not /proxies/NEXUS/delay. Never write this
+ // Coalesce overlapping foreground / handover checks on the same path.
+ // Only an automatic UI refresh can reuse a just completed successful check.
+ static JSONObject checkLive(Core c,boolean automatic)throws Exception{
+   Tunnel t=Tunnel.service;
+   require(t!=null&&Tunnel.live==c&&!t.lost,"网络或线路已变化");
+   long link=t.linkEpoch,route=c.routeEpoch;
+   FutureTask<JSONObject> job;
+   synchronized(c){
+     job=c.liveTest;
+     if(job==null||link!=c.testLink||route!=c.testRoute||
+        (job.isDone()&&(!automatic||now()-c.testTime>5000))){
+       c.testLink=link;c.testRoute=route;c.testTime=0;
+       job=c.liveTest=new FutureTask<>(()->probeLive(c));
+     }
+   }
+   job.run(); // FutureTask permits only one caller to execute the probe.
+   JSONObject result;
+   try{result=job.get();}
+   catch(ExecutionException ex){
+     synchronized(c){if(c.liveTest==job)c.liveTest=null;}
+     if(ex.getCause() instanceof Exception)throw (Exception)ex.getCause();
+     throw ex;
+   }finally{
+     synchronized(c){if(job==c.liveTest&&c.testTime==0)c.testTime=now();}
+   }
+   require(t==Tunnel.service&&c==Tunnel.live&&!t.lost&&link==t.linkEpoch&&route==c.routeEpoch,"线路已变化");
+   if(result.optLong("ms")==0)synchronized(c){if(c.liveTest==job)c.liveTest=null;}
+   return result;
+ }
+ // Probe the live SOCKS inbound. Never write this
  // result to the offline node measurements: routing and targets may differ.
- static JSONObject checkLive(Core c)throws Exception{
+ static JSONObject probeLive(Core c)throws Exception{
   String id=c.get("/proxies/NEXUS").getString("now");
   if(c.plan.optBoolean("coreDns")){
     try{checkDns(c,false);}catch(Exception bad){return obj("ms",0,"id",id,"reason","VPN 内核 DNS 未响应");}
+  }
+  JSONArray table=c.plan.getJSONObject("cfg").getJSONArray("rules");
+  if("rule".equals(c.plan.optString("mode"))&&"MATCH,DIRECT".equals(table.optString(table.length()-1))){
+    // Public test URLs may be DIRECT in allow-list mode. Verify the actual
+    // selected proxy, not the phone's own Internet connection.
+    try{return kernelDelay(c,id,PING).put("id",id);}
+    catch(Exception first){
+      require(c==Tunnel.live,"线路已变更");
+      try{return kernelDelay(c,id,"https://cp.cloudflare.com/generate_204").put("id",id).put("alternate",true);}
+      catch(Exception second){return obj("ms",0,"id",id,"reason",failure(c,id,first));}
+    }
   }
   OkHttpClient client=direct.newBuilder().connectionPool(new ConnectionPool(0,1,TimeUnit.SECONDS))
     .proxy(new java.net.Proxy(java.net.Proxy.Type.SOCKS,new java.net.InetSocketAddress("127.0.0.1",c.port)))

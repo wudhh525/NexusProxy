@@ -286,7 +286,7 @@ const shownRules = computed(() =>
 function blocked(n: NodeInfo) {
   return (
     issue(n.cfg) ||
-    (!p.ipv6 && (isV6(n.cfg) || n.cfg["ip-version"] === "ipv6")
+    (!p.ipv6 && (isV6(n.cfg) || (n.cfg["ip-version"] === "ipv6" && !(n.cfg.type==="hysteria2"&&addressType(n)==="IPv4")))
       ? "IPv6 已关闭"
       : "")
   );
@@ -300,7 +300,7 @@ function info(n: NodeInfo) {
     c.sni || c.servername ? "SNI：" + (c.sni || c.servername) : "",
     c.type === "hysteria2"
       ? "HY2 · " +
-        (isV6(c) ? "IPv6" : c["ip-version"] || "自动") +
+        (addressType(n)==="域名" ? c["ip-version"] || "自动" : addressType(n)) +
         " · UDP MTU " +
         (c["udp-mtu"] || p.hyMtu || "自动")
       : "",
@@ -483,6 +483,7 @@ const log = (s: string) => {
 let timeout = 0,
   revision = 0,
   polling = false,
+  pollAgain = false,
   lastTime = 0,
   queued = Promise.resolve();
 function notice(s: string, bad = false) {
@@ -1310,21 +1311,21 @@ function resetStats() {
   lastTime = 0;
   elapsed.value = "00:00:00";
 }
-function recheck(){
+function recheck(automatic=false){
   routeResults.value=[];
   revision++;
   verified.value=undefined;
   checking.value=false;
-  void check();
+  void check(automatic);
 }
-async function check() {
+async function check(automatic=false) {
   if (!running.value || checking.value) return;
   const epoch = revision;
   checking.value = true;
   probeError.value="";
   void refreshNetwork();
   try {
-    const res = await api("check");
+    const res = await api("check",automatic);
     if (epoch !== revision || !running.value) return;
     if (res.id && stats.value.now && res.id !== stats.value.now) {
       verified.value=undefined;
@@ -1334,7 +1335,8 @@ async function check() {
     verified.value = res.ms || 0;
     if(res.ms&&stats.value.path)void poll();
     probeError.value = res.ms ? "" : res.reason || "验证失败";
-    log(res.ms ? "主线路检测 " + res.ms + " ms" + (res.alternate?" · 备用目标":"") : "主线路：" + probeError.value);
+    const label=p.mode==="direct"?"直连":p.mode==="rule"&&p.unmatched==="DIRECT"?"所选节点":"主线路";
+    log(res.ms ? label+"检测 " + res.ms + " ms" + (res.alternate?" · 备用目标":"") : label+"：" + probeError.value);
   } catch (e) {
     if (epoch === revision) {
       verified.value=0;
@@ -1346,12 +1348,13 @@ async function check() {
 }
 async function poll() {
   if (
-    !visible() || polling ||
+    !visible() ||
     busy.value === "连接中" ||
     busy.value === "断开中" ||
     !ready.value
   )
     return;
+  if(polling){pollAgain=true;return}
   polling = true;
   const epoch = revision;
   try {
@@ -1369,11 +1372,12 @@ async function poll() {
     }
     let needsCheck=!running.value||!!stats.value.offline;
     if(stats.value.generation && stats.value.link!==s.link){
+      routeResults.value=[];diagnostics.value=[];routeRevision++;
       needsCheck=true;
       void refreshNetwork();
     }
     if(stats.value.path&&!s.path)needsCheck=true;
-    if(s.path&&s.path!==stats.value.path){revision++;checking.value=false;verified.value=undefined;}
+    if(s.path&&s.path!==stats.value.path){revision++;checking.value=false;probeError.value="";verified.value=undefined;}
     if (stats.value.generation && stats.value.generation !== s.generation) {
       revision++;
       resetStats();
@@ -1396,7 +1400,8 @@ async function poll() {
       diagnostics.value = [];
       log("AI 线路已切换：" + nameOf(s.aiNow));
     }
-    if (stats.value.now && stats.value.now !== s.now) {
+    const changedNode=stats.value.now && stats.value.now !== s.now;
+    if (changedNode) {
       diagnostics.value = [];
       needsCheck=true;
       log("主线路已切换：" + nameOf(s.now));
@@ -1406,7 +1411,7 @@ async function poll() {
       s.aiNow = stats.value.aiNow;
     stats.value = s;
     running.value = true;
-    if(needsCheck&&!s.path)recheck();
+    if(needsCheck&&!s.path)recheck(!changedNode);
     if(!since.value)since.value=t-(s.elapsedMs||0);
     const sec = Math.floor((s.elapsedMs??(t-since.value))/1000);
     elapsed.value = [
@@ -1420,6 +1425,7 @@ async function poll() {
     if (running.value&&epoch===revision) stats.value = { ...stats.value, offline: true };
   } finally {
     polling = false;
+    if(pollAgain){pollAgain=false;void poll()}
   }
 }
 async function connect(hot = false) {
@@ -1472,7 +1478,7 @@ async function connect(hot = false) {
     running.value = true;
     notice(
       p.system
-        ? "VPN 已启动 · 正在验证主线路"
+        ? "VPN 已启动 · 正在验证"+(p.mode==="direct"?"直连":"主线路")
         : "本地端口已启动 · 未接管其他应用",
     );
   });
@@ -1728,16 +1734,23 @@ watch(
   },
 );
 const ruleProgress=ref(""),ruleError=ref(""),routeBusy=ref(false),routeResults=ref<Obj[]>([]);
+function routeLabel(rule:string){
+  if(rule==="RuleSet CN-IP")return "国内 IP 网段 · CN-IP";
+  if(rule==="RuleSet CN-Domain")return "国内域名 · CN-Domain";
+  if(rule==="RuleSet World-Domain")return "境外域名 · World-Domain";
+  if(rule?.startsWith("SubRules "))return p.mode==="all"?"全局模式":"直连模式";
+  return rule?.trim()==="Match"?"未匹配 · 默认出口":rule;
+}
 function progressLabel(v:Obj){
   return v.step+(v.size?" · "+size(v.size)+(v.total>0?" / "+size(v.total)+" ("+Math.floor(100*v.size/v.total)+"%)":""):"")
 }
 async function runRoutes(){
   if(!running.value||routeBusy.value)return;
-  const epoch=revision;
+  const epoch=revision,route=routeRevision;
   routeBusy.value=true;routeResults.value=[];
   const sink=new Channel<Obj>();
-  sink.onmessage=v=>{if(epoch===revision)routeResults.value.push(v)};
-  try{await api("routeTest",null,sink)}catch(e){warn(e)}
+  sink.onmessage=v=>{if(epoch===revision&&route===routeRevision)routeResults.value.push(v)};
+  try{await api("routeTest",null,sink)}catch(e){if(epoch===revision&&route===routeRevision)warn(e)}
   finally{routeBusy.value=false}
 }
 const pack = ref<Obj>({}),
@@ -1746,15 +1759,19 @@ async function ruleAction(action: string) {
   if (packing.value) return;
   packing.value = action;ruleProgress.value="";ruleError.value="";
   try {
-    const prev = pack.value.rev;
+    const prev = pack.value.rev, incomplete=pack.value.incomplete;
     const sink=new Channel<Obj>();
     sink.onmessage=v=>ruleProgress.value=progressLabel(v);
     pack.value = await api("rulepack",action,sink);
     if(action!=="info"){
       p.rulesAt=action==="update"?Date.now():0;
+      if(pack.value.changed){
+        routeRevision++;routeResults.value=[];diagnostics.value=[];
+        if(running.value)recheck();
+      }
       if(running.value)void poll();
-      ruleProgress.value=(action==="reset"?"已恢复内置规则":prev===pack.value.rev?"已是最新规则":"已更新并校验规则")+
-        (running.value&&p.chinaRules?" · 已回读运行中规则":"");
+      ruleProgress.value=(action==="reset"?"已恢复内置规则":prev!==pack.value.rev?"已更新并校验规则":incomplete?"已补齐并校验规则":"已是最新规则")+
+        (pack.value.mounted?(pack.value.changed?" · 已热加载 "+pack.value.changed+" 个规则集":" · 已回读，无需重载"):"");
       notice(ruleProgress.value)
     }
   }catch(e){
@@ -2181,7 +2198,7 @@ onMounted(async () => {
         <div class="phoneHero" :class="{online:running, trouble:running&&(stats.path||verified===0||stats.offline||p.system&&stats.system===false)}">
           <div class="space">
             <div class="phoneTitle">
-              <small>{{p.system?"Android VPN":"仅本地端口"}} · {{running?elapsed:network.kind||"待机"}}</small>
+              <small>{{p.system?"Android VPN":"仅本地端口"}} · {{running?elapsed:network.kind||"待机"}}{{running&&network.known?" · "+network.kind:""}}</small>
               <h2>{{busy==="连接中"||busy==="断开中"?busy:!running?"未连接":stats.offline?"内核无响应":p.system&&stats.system===false?"VPN 已断开":stats.path?stats.path:verified===0?"线路验证失败":verified?(p.mode==="direct"?"直连可用":"主线路可用"):checking?"正在验证线路":"待重新验证"}}</h2>
             </div>
             <button class="phonePower" :disabled="!!busy" :aria-label="running?'断开代理':'开启代理'" @click="connect()">
@@ -2195,7 +2212,7 @@ onMounted(async () => {
               <small v-else>粘贴分享链接或添加订阅</small>
             </span><ChevronDown/>
           </button>
-          <button v-if="running" class="liveCheck" :disabled="checking" @click="check">
+          <button v-if="running" class="liveCheck" :disabled="checking" @click="check()">
             <span>{{checking?"验证中…":verified?"线路验证 "+verified+" ms":probeError||"待验证"}}</span>
             <b>{{checking?"":"重新验证"}}</b>
           </button>
@@ -2686,9 +2703,10 @@ onMounted(async () => {
               <small v-if="pack.rev" :title="pack.rev"
                 >{{ pack.builtin ? "内置" : "已更新" }} ·
                 {{ pack.date.slice(0, 10) }} · {{ pack.rev.slice(0, 7) }} ·
-                {{ pack.domains.toLocaleString() }} 条域名 ·
-                {{ pack.ips.toLocaleString() }} 条 IP 网段</small
-              >
+                {{ pack.domains.toLocaleString() }} 条国内域名 ·
+                {{ pack.ips.toLocaleString() }} 条 IP 网段 ·
+                {{ pack.world.toLocaleString() }} 条境外域名</small>
+              <small v-if="pack.incomplete">境外域名暂用内置库，一键更新可补齐。</small>
               <small v-if="pack.fallback" class="bad"
                 >缓存不可用，已回退到内置规则。</small>
               <small class="blue" v-if="running&&stats.rulesRevision&&stats.rulesRevision!==pack.rev">已保存新规则，断开重连后生效</small
@@ -2716,7 +2734,8 @@ onMounted(async () => {
                       stats.rulesRevision &&
                       stats.rulesRevision !== pack.rev
                     ? "规则已更换，断开再连接后生效。"
-                    : "规则模式下按中国大陆域名和 IP 网段直连。"
+                    : p.unmatched==="DIRECT"?"未匹配流量直连，不启用境外域名库。"
+                    : "国内域名、已知国内 IP 直连，已知境外域名走主线路；其余域名解析后按国内 IP 库复核。"
             }}更新从 GitHub 拉取，不覆盖手动规则。</small
           >
         </div>
@@ -2849,6 +2868,14 @@ onMounted(async () => {
               ><span>中国大陆域名 / IP</span><span>直接连接</span
               ><span>MetaCubeX</span>
             </div>
+            <template v-if="p.chinaRules&&p.unmatched!=='DIRECT'">
+              <div class="tr rule muted">
+                <span>随后</span><span>境外规则</span><span>已知境外域名</span><span>跟随主线路</span><span>MetaCubeX</span>
+              </div>
+              <div class="tr rule muted">
+                <span>复核</span><span>国内 IP</span><span>其余域名解析结果</span><span>直接连接</span><span>命中时</span>
+              </div>
+            </template>
             <div class="tr rule muted">
               <span>最后</span><span>默认规则</span><span>其他流量</span>
               <span>{{ nameOf(p.unmatched) }}</span><span>默认处理方式</span>
@@ -2902,9 +2929,9 @@ onMounted(async () => {
             }}</small><button
               class="outline"
               :disabled="!running || checking"
-              @click="check"
+              @click="check()"
             >
-              <Wifi />{{ checking ? "检测中" : "验证主线路" }}
+              <Wifi />{{ checking ? "检测中" : p.mode==="direct"?"验证直连":"验证主线路" }}
             </button>
           </div>
         </div>
@@ -2913,12 +2940,13 @@ onMounted(async () => {
           <small v-if="running">{{p.mode==="direct"?"直连 · 所有目标":p.mode==="all"?"全局 · 仅局域网和本地直连":p.chinaRules?"规则 · 国内直连已开启":"规则 · 未启用国内直连"}} · 未匹配{{p.mode==="direct"?"直连":p.mode==="all"?"走代理":nameOf(p.unmatched)}}</small>
           <small v-if="stats.ruleCounts">内核已加载：{{Object.entries(stats.ruleCounts).map(([k,n])=>k+" "+n).join(" / ")||"未引用规则集"}}</small>
           <div v-for="r in routeResults" class="resultLine">
-            <b>{{r.host}} · {{r.exit||"未获取出口"}}</b>
-            <small>{{r.rule}} {{r.ip||"内核未提供目标 IP"}} {{r.http?"HTTP "+r.http:""}}</small>
-            <small>本地 DNS {{r.dns==null?"—":r.dns+" ms"}} · 建连含 TLS {{r.connect==null?"—":r.connect+" ms"}}</small>
+            <div class="space"><b>{{r.host}}</b><b :class="{good:r.exit==='DIRECT',blue:r.exit==='PROXY'}">{{r.exit||"未获取出口"}}</b></div>
+            <small>{{routeLabel(r.rule)}} {{r.http?" · HTTP "+r.http:""}}</small>
+            <small v-if="r.ip&&!r.literal">目标 IP · {{r.ip}}</small>
+            <small>{{r.literal?"直接测 IP":r.dns==null?"按域名请求":"虚拟 DNS "+r.dns+" ms"}} · 建连含 TLS {{r.connect==null?"—":r.connect+" ms"}}</small>
             <small class="bad" v-if="r.error">{{r.error}}</small>
           </div>
-          <small>通过正在运行的 SOCKS 入口访问百度、QQ、Cloudflare，不携带账号。DNS 为虚拟地址应答时间，不是上游解析耗时。下方实时连接按内核实际命中显示。</small>
+          <small>通过当前 SOCKS 入口访问百度、QQ、223.5.5.5 和 Cloudflare，不携带账号。IP 测试只看出口，HTTP 404 也表示已收到响应。DNS 为虚拟地址应答时间，不是上游解析耗时。下方实时连接按内核实际命中显示。</small>
         </div>
         <div class="card options aiPanel">
           <div class="space">
@@ -3111,10 +3139,10 @@ onMounted(async () => {
             节点与订阅凭据由 Android Keystore 加密保护。连接明细不写入本地记录。
           </p>
           <p>
-            连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；直连模式使用百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
+            连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.1 · Android {{abi}}</span
+            <span>NexusProxy 0.7.2 · Android {{abi}}</span
             ><button
               class="link"
               @click="

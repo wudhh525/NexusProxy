@@ -60,6 +60,11 @@ export function plan(d:Obj,probe:boolean){
    const use=n['use-xray']
    for(const k of ['use-xray','skip-cert-verify','dialer-proxy','interface-name','routing-mark','certificate','private-key','ca','ca-str'])delete n[k]
    if(!d.ipv6)n["ip-version"]="ipv4"
+   else if(n.type==='hysteria2'){
+     // A literal endpoint has only one possible address family.
+     if(n.server.includes(':'))n['ip-version']='ipv6'
+     else if(/^\d{1,3}(\.\d{1,3}){3}$/.test(n.server))n['ip-version']='ipv4'
+   }
    if(use&&n.type==='vless')return {name:n.name,udp:n.udp===true,xray:outbound(n,d.ipv6)}
    delete n['spider-x'];delete n['mldsa65-verify']
    return n
@@ -88,7 +93,8 @@ export function plan(d:Obj,probe:boolean){
     for(const r of d.rules){
       if(r.enabled===false)continue
       if(!['DOMAIN','DOMAIN-SUFFIX','DOMAIN-KEYWORD','IP-CIDR','DST-PORT','NETWORK'].includes(r.kind)||/[\r\n,]/.test(r.value)||!['DIRECT','REJECT','NEXUS',...ids].includes(r.target))throw Error("请检查自定义规则")
-      list.push([r.kind,r.value,r.target].join(','))
+      const kind=r.kind==='IP-CIDR'&&r.value.includes(':')?'IP-CIDR6':r.kind
+      list.push([kind,r.value,r.target].join(','))
     }
    }
    if(d.aiTarget)for(const s of ['chatgpt.com','openai.com','oaistatic.com','oaiusercontent.com','chat.com'])list.push('DOMAIN-SUFFIX,'+s+','+ai)
@@ -100,12 +106,18 @@ export function plan(d:Obj,probe:boolean){
    if(normal&&d.chinaRules){
     provider('CN-Domain','geosite');provider('CN-IP','geoip')
     list.push('RULE-SET,CN-Domain,DIRECT','RULE-SET,CN-IP,DIRECT,no-resolve')
+    // A fake IP becomes a hostname before rule evaluation. Only resolve it
+    // for the IP fallback when neither domain set has decided its route.
+    if(d.unmatched!=='DIRECT'){
+      provider('World-Domain','world')
+      list.push('RULE-SET,World-Domain,NEXUS','RULE-SET,CN-IP,DIRECT')
+    }
    }
    list.push('MATCH,'+(normal&&d.unmatched==='DIRECT'?'DIRECT':'NEXUS'))
    return list
  }
 
- const cfg:Obj={mode:'rule','allow-lan':false,'bind-address':'127.0.0.1',ipv6:d.ipv6,'log-level':'warning','unified-delay':true,proxies,'proxy-groups':groups,'find-process-mode':'off',profile:{'store-selected':false},'keep-alive-idle':30,'keep-alive-interval':15,'disable-keep-alive':false,
+ const cfg:Obj={mode:'rule','allow-lan':false,'bind-address':'127.0.0.1',ipv6:d.ipv6,'log-level':'warning','unified-delay':true,'tcp-concurrent':!!d.ipv6,proxies,'proxy-groups':groups,'find-process-mode':'off',profile:{'store-selected':false},'keep-alive-idle':30,'keep-alive-interval':15,'disable-keep-alive':false,
   dns:{enable:true,'enhanced-mode':'redir-host',ipv6:d.ipv6,nameserver:['223.5.5.5','119.29.29.29','1.1.1.1'],'proxy-server-nameserver':['223.5.5.5','119.29.29.29']}}
  if(coreDns){
   Object.assign(cfg.dns,{'enhanced-mode':'fake-ip','fake-ip-range':'198.18.0.1/16'})

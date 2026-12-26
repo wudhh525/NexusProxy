@@ -42,18 +42,40 @@ public final class Tunnel extends VpnService {
  volatile long linkEpoch;
  volatile Network underlying;
  volatile boolean lost;
- boolean registered;
+ volatile boolean registered;
+ boolean bestOnly;
  final java.util.concurrent.atomic.AtomicBoolean queued=new java.util.concurrent.atomic.AtomicBoolean();
+ // Callbacks are serialized on the main looper. Tracking the default
+ // network can track our own VPN even when the core UID bypasses tun0.
+ final Map<Network,NetworkCapabilities> links=new LinkedHashMap<>();
+ void chooseLink(){
+   if(closing||service!=this)return;
+   Network next=null;int best=-1;
+   for(Map.Entry<Network,NetworkCapabilities> item:links.entrySet()){
+     NetworkCapabilities caps=item.getValue();
+     int score=(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)?8:0)
+       +(caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)?4:
+         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)?2:0)
+       +(item.getKey().equals(underlying)?1:0);
+     if(score>best){best=score;next=item.getKey();}
+   }
+   if(Objects.equals(next,underlying)&&lost==(next==null))return;
+   boolean initial=underlying==null&&!lost&&next!=null;
+   underlying=next;lost=next==null;
+   if(!initial)networkChanged(!lost);
+ }
  final ConnectivityManager.NetworkCallback networks=new ConnectivityManager.NetworkCallback(){
    @Override public void onAvailable(Network n){
-     if(closing||service!=Tunnel.this||n.equals(underlying))return;
-     boolean changed=underlying!=null||lost;
-     underlying=n;lost=false;
-     if(changed)networkChanged(true);
+     if(bestOnly)links.clear();
+   }
+   @Override public void onCapabilitiesChanged(Network n,NetworkCapabilities caps){
+     if(!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))return;
+     if(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))links.put(n,caps);
+     else links.remove(n);
+     chooseLink();
    }
    @Override public void onLost(Network n){
-     if(closing||service!=Tunnel.this||!n.equals(underlying))return;
-     lost=true;networkChanged(false);
+     links.remove(n);chooseLink();
    }
  };
  void networkChanged(boolean online){
@@ -73,19 +95,19 @@ public final class Tunnel extends VpnService {
  int stalled;
  void verifyPath(Core c,long epoch,boolean handover){
    lastPathTest=now();
-   final String mode=c.plan.optString("mode"),selected=c.plan.optString("selected");
+   final long route=c.routeEpoch;
    pool.execute(()->{
      String nextState="";
      try{
-       if(Net.checkLive(c).optInt("ms")<=0){
+       if(Net.checkLive(c,false).optInt("ms")<=0){
          if(handover&&prefs().getBoolean("keep",true)&&!lost&&epoch==linkEpoch&&c==live){
            Thread.sleep(1200);
-           if(c!=live||lost||epoch!=linkEpoch)return;
-           if(Net.checkLive(c).optInt("ms")<=0)nextState="线路未响应，请检查节点";
+           if(c!=live||lost||epoch!=linkEpoch||route!=c.routeEpoch)return;
+           if(Net.checkLive(c,false).optInt("ms")<=0)nextState="线路未响应，请检查节点";
          }else nextState="线路未响应，请检查节点";
        }
      }catch(Exception e){nextState="线路复核失败，请重试";}
-     if(service!=this||c!=live||epoch!=linkEpoch||lost||!selected.equals(c.plan.optString("selected"))||!mode.equals(c.plan.optString("mode")))return;
+     if(service!=this||c!=live||epoch!=linkEpoch||lost||route!=c.routeEpoch)return;
      pathState=nextState;
      MainActivity.state();
    });
@@ -105,7 +127,18 @@ public final class Tunnel extends VpnService {
  static void disconnect(){Tunnel s=service;if(s!=null)s.finish();}
  public void onCreate(){
    super.onCreate();service=this;
-   try{getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(networks);registered=true;}catch(RuntimeException ignored){}
+   ConnectivityManager cm=getSystemService(ConnectivityManager.class);
+   NetworkRequest req=new NetworkRequest.Builder()
+     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build();
+   Handler handler=new Handler(Looper.getMainLooper());
+   if(Build.VERSION.SDK_INT>=31)try{
+     cm.registerBestMatchingNetworkCallback(req,networks,handler);registered=true;bestOnly=true;
+   }catch(RuntimeException ignored){} // Some ROMs implement only the passive listener.
+   if(!registered)try{
+     cm.registerNetworkCallback(req,networks,handler);registered=true;
+   }catch(RuntimeException ignored){}
+   if(registered)handler.postDelayed(()->{if(links.isEmpty())chooseLink();},1000);
  }
  static volatile Map<String,String> cachedNames=Collections.emptyMap();
  static volatile Map<String,String> cachedCountries;
@@ -163,7 +196,7 @@ public final class Tunnel extends VpnService {
      JSONObject x=c.get("/connections");up=x.optLong("uploadTotal");down=x.optLong("downloadTotal");
    }
    long dt=Math.max(1,t-lastBytesTime);
-   String title=flag()+"  "+("direct".equals(plan.optString("mode"))?"全部直连":cachedNames.getOrDefault(activeNode,"NexusProxy"));
+   String title="direct".equals(plan.optString("mode"))?"全部直连":flag()+"  "+cachedNames.getOrDefault(activeNode,"NexusProxy");
    String line="↓ "+units(Math.max(0,down-lastDown)*1000/dt)+"/s    ↑ "+units(Math.max(0,up-lastUp)*1000/dt)+"/s";
    String total="累计下载 "+units(down)+"    上传 "+units(up);
    if(!pathState.isEmpty())line=pathState+" · "+line;
@@ -202,7 +235,8 @@ public final class Tunnel extends VpnService {
       plan=load("last");
      }else plan=pending.data;
      require(plan!=null&&(!"BOOT".equals(action)||plan.optBoolean("system")),"请先在应用中连接一次");
-     issue="";
+     if(pending==null)Core.upgradePlan(plan);
+     issue=registered?"":"系统未允许监听网络切换，请在切换后手动验证线路";
      try{if(cachedCountries==null)onProfile(load("profile"));countries=cachedCountries;}catch(Exception ignored){}
      connect();
      prefs().edit().putBoolean("resume",prefs().getBoolean("keep",plan.optBoolean("keepAlive",true))).apply();
@@ -256,7 +290,7 @@ public final class Tunnel extends VpnService {
     lastText="";lastBytesTime=now();lastDown=lastUp=lastNote=lookupTime=0;
     generation++;started=now();live=c;failures=0;
     stalled=0;priorDown=priorUp=0;lastPathTest=now();pathState=lost?"等待网络恢复":"";
-    startForeground(51,notice("NexusProxy  "+flag(),"↓ 0 B/s    ↑ 0 B/s","累计下载 0 B    上传 0 B"));
+    startForeground(51,notice("direct".equals(plan.optString("mode"))?"全部直连":"NexusProxy  "+flag(),"↓ 0 B/s    ↑ 0 B/s","累计下载 0 B    上传 0 B"));
     Quick.refresh();
   }catch(Throwable e){c.close();release();throw e;}
  }
