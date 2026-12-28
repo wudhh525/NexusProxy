@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch, shallowRef } from "vue";
+import { ref, reactive, computed, nextTick, onMounted, watch, shallowRef } from "vue";
+import AppPicker from "./AppPicker.vue";
 import { Channel, invoke } from "./bridge";
 import ShareDialog from "../../shared/ShareDialog.vue";
 import { canonical } from "../../shared/share";
@@ -136,6 +137,8 @@ const p = reactive<Prefs>({
   ipv6: true,
   autoLocation: true,
   chinaRules: true,
+  worldList: false,
+  tcpRace: false,
   cnLookup: "local",
   aiTarget: "NEXUS",
   aiBackup: "",
@@ -193,37 +196,25 @@ const appText=computed({
   get:()=>p.onlyApps?p.includeApps:p.exclude,
   set:(v:string)=>{if(p.onlyApps)p.includeApps=v;else p.exclude=v}
 });
-const chosenApps=computed(()=>new Set(appText.value.split(/[\s,，]+/).filter(Boolean)));
-const appSearch=ref(""),launchers=ref<Obj[]>([]),appsOpen=ref(false);
-const shownApps=computed(()=>{
-  const items=new Map(launchers.value.map(v=>[v.pkg,v]));
-  for(const pkg of chosenApps.value)if(!items.has(pkg))items.set(pkg,{pkg,label:"手动添加"});
-  const q=appSearch.value.trim().toLowerCase();
-  return [...items.values()].filter(v=>(v.label+" "+v.pkg).toLowerCase().includes(q));
-});
-const loadingApps=ref(false);
-async function reloadApps(){
-  if(loadingApps.value)return;
-  loadingApps.value=true;
-  try{launchers.value=await api("apps");appsOpen.value=true}catch(e){warn(e)}
-  finally{loadingApps.value=false}
-}
-function batchApps(invert:boolean){
-  if(locked.value)return;
-  const set=new Set(chosenApps.value);
-  for(const a of shownApps.value){
-    if(invert&&set.has(a.pkg))set.delete(a.pkg);else set.add(a.pkg);
-  }
-  appText.value=[...set].join("\n");
-}
-async function pickApps(){
-  if(appsOpen.value){appsOpen.value=false;return}
-  appSearch.value="";await reloadApps()
-}
-function toggleApp(pkg:string){
-  const set=new Set(chosenApps.value);
-  if(set.has(pkg))set.delete(pkg);else set.add(pkg);
-  appText.value=[...set].join("\n");
+const appSet=(value:string)=>new Set(value.split(/[\s,，;；]+/).filter(Boolean));
+const allowedApps=computed(()=>appSet(p.includeApps)),bypassedApps=computed(()=>appSet(p.exclude));
+const chosenApps=computed(()=>p.onlyApps?allowedApps.value:bypassedApps.value);
+const savingApps=ref(false);
+async function applyApps(value:string){
+  if(locked.value||testing.value||savingApps.value)return;
+  const previous=appText.value;
+  savingApps.value=true;
+  msg.value="";
+  try{
+    appText.value=value;
+    await nextTick();
+    await save(true);
+    open("");
+    notice((p.onlyApps?"白名单":"黑名单")+"已保存 · "+chosenApps.value.size+" 个应用");
+  }catch(e){
+    appText.value=previous;
+    warn(e);
+  }finally{savingApps.value=false}
 }
 const family = ref("");
 const families = ["IPv4","IPv6","域名"];
@@ -615,6 +606,7 @@ function open(m: string) {
   msg.value = "";
 }
 function close() {
+  if(modal.value==="apps"&&savingApps.value)return;
   if (modal.value==="share") {modal.value="";return}
   if (!busy.value) {
     open("");
@@ -674,6 +666,8 @@ function config(
     interval: p.interval,
     tolerance: p.tolerance,
     chinaRules: p.chinaRules,
+    worldList: p.worldList,
+    tcpRace: p.tcpRace,
     cnLookup:p.cnLookup,
     aiTarget: p.aiTarget,
     aiBackup: p.aiBackup,
@@ -1072,15 +1066,9 @@ function toggleAI() {
     );
   else void apply();
 }
-const routingPreset = computed(() => p.mode==="direct"?"direct":
-  p.mode === "all"
-    ? "all"
-    : p.unmatched === "DIRECT"
-      ? "list"
-      : p.chinaRules
-        ? "china"
-        : "custom",
-);
+const worldOnly=computed(()=>p.chinaRules&&p.unmatched==="DIRECT"&&p.worldList);
+const rulePreset=computed(()=>worldOnly.value?"world":p.unmatched==="DIRECT"?"list":p.chinaRules?"china":"custom");
+const routingPreset=computed(()=>p.mode==="rule"?rulePreset.value:p.mode);
 let routeRevision = 0;
 async function switchMode(next: string) {
   if (busy.value || p.mode === next || !["rule", "all","direct"].includes(next)) return;
@@ -1104,8 +1092,7 @@ function presetAllowed(key: string) {
     !busy.value &&
     (!running.value ||
       key === "all" || key==="direct" ||
-      key ===
-        (p.unmatched === "DIRECT" ? "list" : p.chinaRules ? "china" : "custom"))
+      key === rulePreset.value)
   );
 }
 function usePreset(key: string) {
@@ -1119,8 +1106,9 @@ function usePreset(key: string) {
     return;
   }
   p.mode = "rule";
-  p.chinaRules = key === "china";
-  p.unmatched = key === "list" ? "DIRECT" : "NEXUS";
+  p.chinaRules = key === "china" || key === "world";
+  p.worldList = key === "world";
+  p.unmatched = key === "list" || key === "world" ? "DIRECT" : "NEXUS";
 }
 const diagnostics = ref<Obj[]>([]),
   diagnosing = ref(false),
@@ -1560,7 +1548,7 @@ async function connect(hot = false) {
         p.aiBackup === p.aiTarget)
     )
       throw Error("AI 备用节点不可用，请在分流规则中重新选择");
-    if(p.system && p.onlyApps && !chosenApps.value.size)throw Error("先填写需要代理的应用包名")
+    if(p.system && p.onlyApps && !chosenApps.value.size)throw Error("请先在「设置 → 网络 → 应用分流」选择至少一个白名单应用")
     if(selected.value)await matchPins([selected.value]);
     if(saveTimer)await save(true);else await queued;
     await api("start", config());
@@ -1709,6 +1697,8 @@ watch(
     p.unmatched,
     p.autoLocation,
     p.chinaRules,
+    p.worldList,
+    p.tcpRace,
     p.cnLookup,
     p.aiTarget,
     p.aiBackup,
@@ -2195,7 +2185,6 @@ onMounted(async () => {
       }
       lastTime=0;
       void refreshNetwork();void poll();schedule();
-      if(appsOpen.value&&page.value===6)void reloadApps();
       if(page.value===6||waitingInstall.value||pendingCore||queue.length||versions.app.prepared)void refreshUpdates();
       function maintain(){
         if(!visible())return;
@@ -2633,7 +2622,9 @@ onMounted(async () => {
             <button
               v-for="opt in [
                 ['china', '绕过大陆', '国内直连，其他走代理'],
-                ['list', '仅指定代理', '只代理指定目标，其余直连'],
+                ['world', '境外名单', '已知境外域名走代理，其余直连'],
+                ['list', '仅指定代理', '指定目标走代理，其余直连'],
+                ['custom','自定义优先','关闭地域库，未匹配走代理'],
                 ['all', '全局代理', '除回环及局域网外，全部走代理'],
                 ['direct','全部直连','保留 VPN，不经过代理节点'],
               ]"
@@ -2644,6 +2635,12 @@ onMounted(async () => {
               <b>{{ opt[1] }} <Check v-if="routingPreset === opt[0]" /></b
               ><small>{{ opt[2] }}</small>
             </button>
+          </div>
+          <small v-if="routingPreset==='world'" class="presetNote">自定义和 AI 规则优先。未收录域名及无法识别域名的公网 IP 默认直连，可能无法访问部分境外服务。</small>
+          <div class="space appJump" v-if="p.system">
+            <div><b>应用范围 · {{p.onlyApps?"白名单":"黑名单"}}</b>
+            <small>{{p.onlyApps?"仅名单内应用进入 VPN":"名单内应用绕过 VPN"}} · {{chosenApps.size}} 项</small></div>
+            <button class="light" @click="settingTab=1;change(6)">管理应用<ChevronRight/></button>
           </div>
         </div>
         <div class="card options aiRule">
@@ -2813,7 +2810,7 @@ onMounted(async () => {
               :aria-checked="p.chinaRules"
               :class="{ checked: p.chinaRules }"
               :disabled="locked"
-              @click="p.chinaRules = !p.chinaRules"
+              @click="p.chinaRules = !p.chinaRules;p.worldList=false"
             >
               <i />
             </button>
@@ -2828,6 +2825,7 @@ onMounted(async () => {
                       stats.rulesRevision &&
                       stats.rulesRevision !== pack.rev
                     ? "规则已更换，断开再连接后生效。"
+                    : worldOnly?"境外名单：命中境外库走主线路，未知域名和未识别的公网 IP 直连。"
                     : p.unmatched==="DIRECT"?"未匹配流量直连，不启用境外域名库。"
                     : "国内域名、已知国内 IP 直连，已知境外域名走主线路；其余域名解析后按国内 IP 库复核。"
             }}更新从 GitHub 拉取，不覆盖手动规则。</small>
@@ -2873,7 +2871,7 @@ onMounted(async () => {
                 placeholder="查找域名、端口或目标"
             /></label>
             <small>未匹配流量</small
-            ><select v-model="p.unmatched" :disabled="locked">
+            ><select v-model="p.unmatched" :disabled="locked" @change="p.worldList=false">
               <option value="NEXUS">跟随主线路</option>
               <option value="DIRECT">直接连接</option>
             </select>
@@ -2970,11 +2968,11 @@ onMounted(async () => {
               ><span>中国大陆域名 / IP</span><span>直接连接</span
               ><span>MetaCubeX</span>
             </div>
-            <template v-if="p.chinaRules&&p.unmatched!=='DIRECT'">
+            <template v-if="p.chinaRules&&(p.unmatched!=='DIRECT'||worldOnly)">
               <div class="tr rule muted">
                 <span>随后</span><span>境外规则</span><span>已知境外域名</span><span>跟随主线路</span><span>MetaCubeX</span>
               </div>
-              <div class="tr rule muted">
+              <div v-if="!worldOnly" class="tr rule muted">
                 <span>复核</span><span>国内 IP</span><span>其余域名解析结果</span><span>直接连接</span><span>命中时</span>
               </div>
             </template>
@@ -3044,7 +3042,7 @@ onMounted(async () => {
               <button class="light" :disabled="!running||routeBusy||!!busy" @click="runRoutes()">{{routeBusy&&!routeDouyin?"测试中…":"实测出口"}}</button>
             </div>
           </div>
-          <small v-if="running">{{p.mode==="direct"?"直连 · 所有目标":p.mode==="all"?"全局 · 仅局域网和本地直连":p.chinaRules?"规则 · 国内直连已开启":"规则 · 未启用国内直连"}} · 未匹配{{p.mode==="direct"?"直连":p.mode==="all"?"走代理":nameOf(p.unmatched)}}</small>
+          <small v-if="running">{{p.mode==="direct"?"直连 · 所有目标":p.mode==="all"?"全局 · 仅局域网和本地直连":worldOnly?"规则 · 境外名单":p.chinaRules?"规则 · 国内直连已开启":"规则 · 未启用国内直连"}} · 未匹配{{p.mode==="direct"?"直连":p.mode==="all"?"走代理":nameOf(p.unmatched)}}</small>
           <small v-if="stats.ruleCounts">内核已加载：{{Object.entries(stats.ruleCounts).map(([k,n])=>k+" "+n).join(" / ")||"未引用规则集"}}</small>
           <div v-for="r in routeResults" class="resultLine">
             <div class="space"><b>{{r.host}}</b><b :class="{good:r.exit==='DIRECT',blue:r.exit==='PROXY'}">{{r.exit||"未获取出口"}}</b></div>
@@ -3251,7 +3249,7 @@ onMounted(async () => {
             连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.4 · Android {{abi}}</span
+            <span>NexusProxy 0.7.5 · Android {{abi}}</span
             ><button
               class="link"
               @click="
@@ -3294,28 +3292,17 @@ onMounted(async () => {
           <div class="setting"><div>{{network.kind||"手机网络"}}<small>{{network.known?(network.v6?"发现 IPv6 默认路由":"未发现可用 IPv6 路由"):"暂时无法判断 IPv6 路由"}}</small></div><button class="light" @click="refreshNetwork">复查</button></div>
           <h2><Settings />网络连接</h2>
           <div v-if="p.system" class="appRoutes">
-            <div class="space"><b>应用分流</b><small>已选择 {{chosenApps.size}} 个应用</small></div>
+            <div class="space"><b>应用分流</b><small>进入 VPN 后仍遵循路由模式</small></div>
             <div class="seg wide">
-              <button v-for="m in [true,false]" :class="{sel:p.onlyApps===m}" :disabled="locked" :aria-pressed="p.onlyApps===m" @click="p.onlyApps=m">{{m?"白名单":"黑名单"}}</button>
+              <button v-for="m in [true,false]" :key="String(m)" :class="{sel:p.onlyApps===m}" :disabled="locked||testing" :aria-pressed="p.onlyApps===m" @click="p.onlyApps=m">{{m?"白名单":"黑名单"}} · {{m?allowedApps.size:bypassedApps.size}}</button>
             </div>
-            <small>{{p.onlyApps?"仅选中的应用进入 VPN，其他应用直连。至少选择一个应用。":"选中的应用直连，其余应用进入 VPN。留空即全部接管。"}}两份名单独立保存。进入 VPN 后遵循当前路由模式。列表仅显示系统可见的启动器应用，其他应用可手填包名。</small>
-            <button class="light" :disabled="locked||loadingApps" @click="pickApps">{{loadingApps?"读取中…":appsOpen?"收起列表":"选择已安装应用"}}</button>
-            <template v-if="appsOpen">
-              <input type="search" v-model="appSearch" placeholder="搜索应用或包名"/>
-              <div class="appBatch"><small>{{shownApps.length}} 项</small>
-                <button class="link" :disabled="locked" @click="batchApps(false)">全选结果</button>
-                <button class="link" :disabled="locked" @click="batchApps(true)">反选</button>
-                <button class="link" :disabled="loadingApps" @click="reloadApps">刷新</button>
-              </div>
-              <div class="appChoices">
-                <label v-for="a in shownApps" :key="a.pkg"><input type="checkbox" :disabled="locked" :checked="chosenApps.has(a.pkg)" @change="toggleApp(a.pkg)"/><span>{{a.label}}<small>{{a.pkg}}</small></span></label>
-                <small v-if="!shownApps.length">未找到启动器应用，可在下方手动填写包名。</small>
-              </div>
-            </template>
-            <details><summary>手动编辑包名 · 每行一个</summary>
-              <textarea v-model="appText" :disabled="locked" class="exclude" placeholder="com.example.app"></textarea>
-            </details>
-            <small v-if="locked">请断开并结束检测后编辑名单。</small>
+            <small>{{p.onlyApps?"仅选中应用进入 VPN，其他应用直连。至少选择一项。":"选中应用不经过 VPN，其余应用按规则分流。留空即全部接管。"}}两份名单独立保存。</small>
+            <button class="light appManage" @click="open('apps')">{{locked||testing?"查看名单":"选择应用"}} · 已选 {{chosenApps.size}} 个<ChevronRight/></button>
+            <small>{{locked||testing?"断开并结束检测后可修改。":"支持筛选已选、未选及手动添加包名。"}}仅列出系统可见的启动器应用，图标由本机读取。</small>
+          </div>
+          <div class="setting">
+            <div>多地址并发拨号<small>默认关闭，与 IPv6 独立。若部分 IP 经常超时，可开启并行尝试，但会增加连接数。</small></div>
+            <button class="toggle" role="switch" :aria-checked="p.tcpRace" :class="{checked:p.tcpRace}" :disabled="locked||testing" aria-label="多地址并发拨号" @click="p.tcpRace=!p.tcpRace"><i/></button>
           </div>
           <div class="setting"><div>VPN MTU<small>默认 1400，节点 HY2 参数单独设置。</small></div>
           <select v-model.number="p.mtu" :disabled="locked"><option v-for="v in [1280,1360,1400,1420,1500]" :value="v">{{v}}</option></select></div>
@@ -3672,7 +3659,8 @@ onMounted(async () => {
       <p>{{ fatal }}</p>
     </div>
 
-    <ShareDialog v-if="modal==='share'" :items="pickedRows" :mobile="true" :parse="parseNodes" :send="sendNodes" @done="doneSharing" @close="close"/>
+    <AppPicker v-if="modal==='apps'" :value="appText" :only="p.onlyApps" :locked="locked||!!testing" :saving="savingApps" :error="msg" @close="close" @apply="applyApps"/>
+    <ShareDialog v-else-if="modal==='share'" :items="pickedRows" :mobile="true" :parse="parseNodes" :send="sendNodes" @done="doneSharing" @close="close"/>
     <div v-else-if="modal" class="overlay" @mousedown.self="close">
       <div class="dialog card">
         <div class="space">

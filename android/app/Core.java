@@ -37,7 +37,7 @@ final class Core {
  static void upgradePlan(JSONObject plan)throws Exception{
    if(!plan.optBoolean("gateGlobal"))return;
    JSONObject cfg=plan.getJSONObject("cfg"),p=cfg.optJSONObject("rule-providers");
-   cfg.put("tcp-concurrent",plan.optBoolean("ipv6"));
+   cfg.put("tcp-concurrent",plan.optBoolean("tcpRace",false));
    if(p==null||p.has("World-Domain")||!p.has("CN-Domain")||!p.has("CN-IP"))return;
    JSONArray rules=cfg.getJSONArray("rules");int last=rules.length()-1;
    if(last<2||!"MATCH,NEXUS".equals(rules.optString(last))||
@@ -408,21 +408,8 @@ final class Core {
    case "hy2Fingerprint":return Certificate.inspect(d);
    case "fetch":return Net.subscription(d);
    case "aiCheck":return Net.ai(need(Tunnel.live),s);
-   case "apps":{
-     android.content.pm.PackageManager pm=app.getPackageManager();
-     android.content.Intent intent=new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER);
-     TreeMap<String,String> labels=new TreeMap<>();
-     for(android.content.pm.ResolveInfo r:pm.queryIntentActivities(intent,0)){
-       String pkg=r.activityInfo.packageName;
-       if(!pkg.equals(app.getPackageName())&&!labels.containsKey(pkg))labels.put(pkg,r.activityInfo.applicationInfo.loadLabel(pm).toString());
-     }
-     JSONArray list=new JSONArray();
-     List<String> packages=new ArrayList<>(labels.keySet());
-     java.text.Collator order=java.text.Collator.getInstance(Locale.getDefault());
-     packages.sort((a,b)->order.compare(labels.get(a),labels.get(b)));
-     for(String pkg:packages)list.put(obj("pkg",pkg,"label",labels.get(pkg)));
-     return list;
-   }
+   case "apps":return AppCatalog.list();
+   case "closeApps":AppCatalog.clear();return null;
    case "platform":return obj("abi",abi(),"xray",hasXray(),"android",android.os.Build.VERSION.RELEASE,"sdk",android.os.Build.VERSION.SDK_INT);
    case "network":return Net.network();
    case "selfTest":return selfTest(d);
@@ -443,6 +430,8 @@ final class Core {
   if(nodes!=null)for(int i=0;i<nodes.length();i++){
    JSONObject n=nodes.getJSONObject(i);key.put(n.opt("id"));key.put(n.opt("cfg"));
   }
+  // Avoid invalidating an unchanged legacy profile on its first save.
+  key.put(d.optBoolean("tcpRace")).put(d.optBoolean("worldList"));
   return key.toString();
  }
 }

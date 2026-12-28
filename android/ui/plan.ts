@@ -108,16 +108,18 @@ export function plan(d:Obj,probe:boolean){
     list.push('RULE-SET,CN-Domain,DIRECT','RULE-SET,CN-IP,DIRECT,no-resolve')
     // A fake IP becomes a hostname before rule evaluation. Only resolve it
     // for the IP fallback when neither domain set has decided its route.
-    if(d.unmatched!=='DIRECT'){
+    // The opt-in world list never requires a DNS round trip to decide the default.
+    if(d.unmatched!=='DIRECT'||d.worldList===true){
       provider('World-Domain','world')
-      list.push('RULE-SET,World-Domain,NEXUS','RULE-SET,CN-IP,DIRECT')
+      list.push('RULE-SET,World-Domain,NEXUS')
+      if(d.unmatched!=='DIRECT')list.push('RULE-SET,CN-IP,DIRECT')
     }
    }
    list.push('MATCH,'+(normal&&d.unmatched==='DIRECT'?'DIRECT':'NEXUS'))
    return list
  }
 
- const cfg:Obj={mode:'rule','allow-lan':false,'bind-address':'127.0.0.1',ipv6:d.ipv6,'log-level':'warning','unified-delay':true,'tcp-concurrent':!!d.ipv6,proxies,'proxy-groups':groups,'find-process-mode':'off',profile:{'store-selected':false},'keep-alive-idle':30,'keep-alive-interval':15,'disable-keep-alive':false,
+ const cfg:Obj={mode:'rule','allow-lan':false,'bind-address':'127.0.0.1',ipv6:d.ipv6,'log-level':'warning','unified-delay':true,'tcp-concurrent':!probe&&d.tcpRace===true,proxies,'proxy-groups':groups,'find-process-mode':'off',profile:{'store-selected':false},'keep-alive-idle':30,'keep-alive-interval':15,'disable-keep-alive':false,
   dns:{enable:true,'enhanced-mode':'redir-host',ipv6:d.ipv6,nameserver:['223.5.5.5','119.29.29.29','1.1.1.1'],'proxy-server-nameserver':['223.5.5.5','119.29.29.29']}}
  if(coreDns){
   Object.assign(cfg.dns,{'enhanced-mode':'fake-ip','fake-ip-range':'198.18.0.1/16'})
@@ -141,5 +143,5 @@ export function plan(d:Obj,probe:boolean){
   if(coreDns&&d.ipv6)cfg.dns['fake-ip-range6']='fd77:6e78:7072::1/64'
   cfg.sniffer={enable:true,'force-dns-mapping':false,'parse-pure-ip':false,'override-destination':false,sniff:{HTTP:{ports:[80,'8080-8880']},TLS:{ports:[443,8443]},QUIC:{ports:[443,8443]}}}
  }else cfg.rules=ids.map(id=>'IN-USER,'+id+','+id).concat('MATCH,REJECT')
- return {cfg,cnLookup:d.cnLookup||"local",threeModes:!probe,gateGlobal:!probe,coreDns,policy:d.policy,ipv6:d.ipv6,system:d.system,port:d.port,mode:d.mode,keepAlive:d.keepAlive,backup:!!d.aiBackup,mtu:d.mtu,onlyApps:d.onlyApps,exclude:d.exclude,realDelay:d.realDelay,selected:d.selected,quality:d.quality,extra:d.extra}
+ return {cfg,cnLookup:d.unmatched==='DIRECT'?'local':d.cnLookup||"local",tcpRace:d.tcpRace===true,threeModes:!probe,gateGlobal:!probe,coreDns,policy:d.policy,ipv6:d.ipv6,system:d.system,port:d.port,mode:d.mode,keepAlive:d.keepAlive,backup:!!d.aiBackup,mtu:d.mtu,onlyApps:d.onlyApps,exclude:d.exclude,realDelay:d.realDelay,selected:d.selected,quality:d.quality,extra:d.extra}
 }

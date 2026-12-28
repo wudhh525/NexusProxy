@@ -5,7 +5,7 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 | 平台 | 版本 | 网络接入 | 安装包选择 |
 | --- | --- | --- | --- |
 | Windows x64 | 0.5.14 | 系统代理或本地端口 | [安装版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-Setup-x64.exe) · [便携版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.14/NexusProxy-0.5.14-x64.exe) |
-| Android 10 及以上 | 0.7.4 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.4/NexusProxy-0.7.4-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.4/NexusProxy-0.7.4-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.4) |
+| Android 10 及以上 | 0.7.5 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.5/NexusProxy-0.7.5-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.5/NexusProxy-0.7.5-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.5) |
 
 [版本记录](CHANGELOG.md) · [发布页](https://github.com/wudhh525/NexusProxy/releases)
 
@@ -13,8 +13,8 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 
 1. 在节点中心导入自己的节点或订阅，使用延迟测试确认可用性。下载测试会实际消耗流量。
 2. 选择节点和路由模式。Windows 开启系统代理，Android 首次使用时确认系统 VPN 授权。
-3. Android 白名单只接管勾选应用，黑名单不接管勾选应用。进入 VPN 的流量再按路由规则处理。
-4. Android 选择「分流 → 绕过大陆」后，可在「诊断 → 分流诊断 → 实测出口」查看国内域名、国内 IP 和境外域名的实际出口。切换路由模式只影响新连接。
+3. Android「设置 → 网络 → 应用分流」：白名单仅接管勾选应用，黑名单让勾选应用绕过 VPN。名单分别保存；列表可筛选全部、已选、未选及用户 / 系统应用。批量操作针对过滤后的所有页，保存前可撤销或取消。图标来自系统可见的启动器应用，不上传应用列表。
+4. Android「分流 → 绕过大陆」适合未命中时走代理；「境外名单」只将已收录的境外域名交给主线路，其余默认直连，包括未识别的境外 IP。两种策略均优先应用自定义和 AI 规则。可在「诊断 → 分流诊断 → 实测出口」查看国内域名、国内 IP 和境外域名的实际出口。切换路由模式只影响新连接。
 5. Android 在「设置 → 内核」一键更新，系统会逐个请求安装确认。arm64-v8a 和 x86_64 支持双内核，32 位设备只更新 Mihomo。也可先联网检查版本，再导入与该版本及架构对应的官方压缩包。
 6. 更新后可在各内核卡片上「回滚内核」，包括首次升级回到内置版。回滚后不自动重装该版本；若新版仍在设备上，可直接「切回新版」。切换正在使用的内核会短暂重连。
 7. Android「分流 → 绕过大陆」默认在国内 IP 复核时用系统或国内 DNS 解析未分类域名，境外库命中的域名仍交给主线路。希望未分类域名也通过代理查询时，选「代理复核」。如遇图片白屏，可断开后选「国内真实 IP」（需要内核 DNS），再连接。此选项下国内 DNS 仍本地解析，切全局后新连接走代理。

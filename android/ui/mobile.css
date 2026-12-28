@@ -28,7 +28,6 @@ button.light,button.outline,button.primary{min-height:38px}
 .dialog{width:min(520px,100%);max-height:92vh;max-height:92dvh}
 .overlay{padding:0 12px}
 .dialog label,.dialog input,.dialog textarea,.dialog select{min-width:0;max-width:100%}
-textarea.exclude{display:block;width:100%;margin-top:8px;padding:12px;height:95px;border-radius:12px;resize:none;background:var(--fade)}
 .notice{flex-wrap:wrap}
 .setting > div:first-child{min-width:0}
 .options .setting{padding-block:12px;min-height:57px}
@@ -178,27 +177,26 @@ button.phonePower{border-radius:50%;width:62px;height:62px;background:white;colo
 .coreTransfer button{flex:none}
 .releaseItem details>button{margin:10px 0 0}
 .releaseItem input[type=password]{width:100%;min-width:0}
-.appRoutes summary,.releaseItem summary{color:var(--brand);cursor:pointer;padding:10px 0;font-size:14px}
+.releaseItem summary{color:var(--brand);cursor:pointer;padding:10px 0;font-size:14px}
 .releaseItem pre{max-height:200px;overflow:auto;white-space:pre-wrap;font-size:12px;color:var(--sub);line-height:1.55}
-.appRoutes input[type=search],.releaseItem input[type=url]{width:100%;margin:6px 0}
-.appChoices{max-height:32vh;overflow:auto;overscroll-behavior:contain}
-.appChoices label{display:flex;flex-direction:row;align-items:center;gap:14px;padding:10px;border-top:1px solid var(--border)}
-.appChoices input[type=checkbox]{width:20px;height:20px;accent-color:var(--brand);flex:none}
-.appChoices small,.resultLine small{display:block}
+.releaseItem input[type=url]{width:100%;margin:6px 0}
+.appRoutes .appManage{justify-content:space-between;min-height:46px;padding:0 14px}
+.appJump{margin-top:12px;border-top:1px solid var(--border);padding-top:12px;gap:8px;font-size:14px}
+.appJump small,.presetNote{display:block;margin-top:6px}
+.appJump button.light{font-size:13px;padding:0 10px}
+.resultLine small{display:block}
 .resultLine{padding:12px;border-radius:12px;background:var(--fade);gap:5px}
 .sourceGroups{display:flex;overflow:auto;gap:6px;align-items:center;padding:4px 12px}
 .sourceGroups button{white-space:nowrap;min-height:42px;padding:6px 10px;color:var(--brand);font-size:13px}
 .sourceGroups button[aria-expanded]{background:var(--fade);border-radius:12px}
 .sourceGroups button[aria-expanded=false]{color:var(--sub);background:var(--bg)}
-.nodePager,.appBatch{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+.nodePager{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
 .nodePager{padding:5px 14px;background:var(--fade);border-top:1px solid var(--border)}
-.nodePager button,.appBatch button,.phonePanel .seg button{min-height:42px}
+.nodePager button,.phonePanel .seg button{min-height:42px}
 .phonePanel .space,.phonePanel .seg,.tools .seg{flex-wrap:wrap;gap:4px}
 .phoneTitle h2{overflow-wrap:anywhere;line-height:1.35}
 .phoneChoice small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.appChoices label span{min-width:0;overflow-wrap:anywhere}
-.appChoices label:has(input:checked){background:var(--fade)}
-.appBatch button,.nodePager button{font-size:13px;padding:4px}
+.nodePager button{font-size:13px;padding:4px}
 .routePresets{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media(max-width:540px){.routePresets{grid-template-columns:1fr}.phonePanel .seg button{padding:6px 10px}}
 @media(max-height:480px){.shell aside button{height:42px;gap:2px}main header.space{min-height:48px;padding:4px 0}}

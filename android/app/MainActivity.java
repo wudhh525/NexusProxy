@@ -32,6 +32,11 @@ public final class MainActivity extends Activity {
      Uri u=r.getUrl();String path=u.getPath();
      if(HOST.equals(u.getHost())&&"https".equals(u.getScheme())&&path!=null&&path.matches("/[a-zA-Z0-9/_.-]+")&&!path.contains("..")){
       try{
+       if(path.startsWith("/app-icon/")){
+        byte[] icon=AppCatalog.icon(path.substring("/app-icon/".length()));
+        if(icon!=null)return new WebResourceResponse("image/png",null,200,"OK",Collections.singletonMap("Cache-Control","no-store"),new ByteArrayInputStream(icon));
+        throw new FileNotFoundException();
+       }
        String ext=path.substring(path.lastIndexOf('.')+1);
        String mime=ext.equals("js")?"application/javascript":ext.equals("css")?"text/css":ext.equals("html")?"text/html":ext.equals("svg")?"image/svg+xml":"image/png";
        return new WebResourceResponse(mime,"UTF-8",getAssets().open("www"+path));
@@ -247,5 +252,5 @@ public final class MainActivity extends Activity {
  }
  protected void onResume(){super.onResume();if(web!=null){web.onResume();js("window.mobileVisible?.(true)");}}
  protected void onPause(){if(web!=null){js("window.mobileVisible?.(false)");web.onPause();}super.onPause();}
- protected void onDestroy(){if(current.get()==this)current.clear();fileBody=null;if(web!=null){web.removeJavascriptInterface("NexusMobile");web.stopLoading();if(web.getParent() instanceof ViewGroup)((ViewGroup)web.getParent()).removeView(web);web.destroy();web=null;}super.onDestroy();}
+ protected void onDestroy(){if(current.get()==this){current.clear();AppCatalog.clear();}fileBody=null;if(web!=null){web.removeJavascriptInterface("NexusMobile");web.stopLoading();if(web.getParent() instanceof ViewGroup)((ViewGroup)web.getParent()).removeView(web);web.destroy();web=null;}super.onDestroy();}
 }
