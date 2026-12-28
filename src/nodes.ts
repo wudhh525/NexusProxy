@@ -54,6 +54,9 @@ export type Prefs = {
   aiHealth: string;
   globalAI: boolean;
   chinaRules: boolean;
+  worldList: boolean;
+  cnLookup: "local" | "proxy";
+  tcpRace: boolean;
   hotkeys: string[];
   extraLookup: boolean;
   keepAlive: boolean;
@@ -262,7 +265,8 @@ function hy2Line(body: string, name: string) {
     server: serverHost(m[1]),
     name,
     password,
-    port: Number(ports.split(/[,-]/)[0]),
+    // mport overrides the active hopping range, not the saved single-port fallback.
+    port: Number(m[2] && /^\d+$/.test(m[2]) && /[,-]/.test(ports) ? m[2] : ports.split(/[,-]/)[0]),
     udp: true,
     sni: get("sni", "peer", "serverName", "servername"),
     obfs: get("obfs"),
@@ -302,6 +306,8 @@ export function keepCustom(old: NodeInfo, fresh: NodeInfo): NodeInfo {
 }
 
 function line(raw: string, plain: string): Obj {
+  // Schemes are case insensitive. The rest can contain case-sensitive Base64.
+  raw = raw.replace(/^[a-z0-9]+:\/\//i, (scheme) => scheme.toLowerCase());
   if (raw.startsWith("nexusproxy://node/")) {
     const payload = raw.slice("nexusproxy://node/".length);
     if (!/^[a-zA-Z0-9_-]+$/.test(payload)) throw Error();
@@ -406,6 +412,13 @@ function line(raw: string, plain: string): Obj {
   }
   if (t === "tuic" || t === "vless") n.uuid = user;
   if (t !== "vless") n.password = t === "tuic" ? pass : user;
+  // Trojan uses the entire userinfo as its password, not a user:pass pair.
+  if (t === "trojan") {
+    const authority = body.slice(body.indexOf("://") + 3).split(/[/?]/, 1)[0];
+    const at = authority.lastIndexOf("@");
+    if (at < 1) throw Error();
+    n.password = decode(authority.slice(0, at));
+  }
   if (t === "vless" || t === "trojan") {
     n.tls = t === "trojan" || ["tls", "reality"].includes(q("security"));
     if (t === "vless") {
@@ -481,12 +494,16 @@ function linkRows(s: string) {
       if (!pos) continue;
       if (!start && !/^[a-z0-9]+:\/\//i.test(row)) break;
       const separated = edge.test(row[pos - 1]);
-      // A bare HTTP URL might be part of a path or remark, not another node.
-      if (/^http/i.test(found[0]) && (!separated || !/^[^/?#\s]+:\d{1,5}(?:[/?#\s]|$)/.test(row.slice(scheme.lastIndex)))) continue;
-      if (!separated) {
-        // PC exports end with # followed by a percent-encoded tag. A second
-        // literal scheme after that tag cannot be part of the encoded tag.
-        if (hash < 0 || hash >= pos) continue;
+      // A bare HTTP URL in a path/remark is not a proxy. For folded exports
+      // require an explicit port and a new tag, not just another web URL.
+      const afterTag = hash >= start && hash < pos;
+      const encoded = !afterTag && /^(?:vmess|nexusproxy):\/\//i.test(row.slice(start, start + 13)) &&
+        /^(?:vmess:\/\/|nexusproxy:\/\/node\/)[A-Za-z0-9+/_-]+=*$/i.test(row.slice(start, pos));
+      if (!separated && !afterTag && !encoded) continue;
+      if (/^http/i.test(found[0])) {
+        const next = row.slice(scheme.lastIndex);
+        if (!/^[^/?#\s]+:\d{1,5}(?:[/?#\s]|$)/.test(next)) continue;
+        if (!separated && !/^[^/?#\s]+:\d{1,5}\/?(?:\?[^#\s]*)?#/.test(next)) continue;
       }
       const prev = trimEdges(row.slice(start, pos)).replace(/(?:\\r\\n|\\n|\\r)$/, "");
       if (prev) rows.push(prev);
@@ -505,7 +522,7 @@ export function linkPreview(raw: string) {
 }
 // An old release could save a folded link, including its credentials, as a remark.
 export function restoredName(n: Pick<NodeInfo, "name" | "cfg">) {
-  const i = n.name.search(/(?:vless|hy2|hysteria2|trojan|tuic):\/\/[^\s/#?]+@/i);
+  const i = n.name.search(/(?:(?:vless|hy2|hysteria2|trojan|tuic|ss|socks5?|https?):\/\/[^\s/#?]+@|(?:vmess|nexusproxy|ss):\/\/[a-z0-9+/_-]{16})/i);
   return i < 0 ? n.name : trimEdges(n.name.slice(0, i)) || endpoint(n.cfg);
 }
 // Only return fixed messages. URL and decoder exceptions can contain credentials.
@@ -577,7 +594,7 @@ export function parseNodes(raw: string, source = "", plain = "socks5") {
         cfg,
         key,
         certNotice,
-        name: String(n.name || endpoint(cfg)).slice(0, 120),
+        name: restoredName({ name: String(n.name || endpoint(cfg)), cfg }).slice(0, 120),
         star: false,
       });
     } catch (e) {

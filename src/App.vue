@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch, shallowRef, toRaw } from "vue";
+import { ref, reactive, computed, onMounted, nextTick, watch, shallowRef, toRaw } from "vue";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import Hy2Pin from "./Hy2Pin.vue";
 import ExportDialog from "./ExportDialog.vue";
@@ -145,6 +145,9 @@ const p = reactive<Prefs>({
   ipv6: true,
   autoLocation: true,
   chinaRules: true,
+  worldList: false,
+  cnLookup: "local",
+  tcpRace: false,
   aiTarget: "NEXUS",
   aiBackup: "",
   aiHealth: "chatgpt.com",
@@ -195,6 +198,7 @@ const raw = ref(""),
   sort = ref(false),
   file = ref<HTMLInputElement>(),
   filter = ref(""),
+  routeScope = ref(""),
   ask = ref(""),
   decision = shallowRef<() => void>();
 const pastedLinks = computed(() => linkPreview(raw.value));
@@ -208,11 +212,31 @@ const editIndex = ref(-1),
   probeError = ref(""),
   currentTest = ref(""),
   planned = ref(0);
+// A suffix also matches itself. An earlier, broader suffix can make a
+// later exception unreachable. Keep user order and only explain the conflict.
+const shadowedRules = computed(() => {
+  const suffixes = new Map<string, number>();
+  const covered = new Map<number, number>();
+  p.rules.forEach((r, index) => {
+    if (r.enabled === false || !["DOMAIN", "DOMAIN-SUFFIX"].includes(r.kind)) return;
+    const host = r.value.toLowerCase().replace(/\.$/, "");
+    let first = index;
+    for (let part = host; part; ) {
+      first = Math.min(first, suffixes.get(part) ?? index);
+      const dot = part.indexOf(".");
+      if (dot < 0) break;
+      part = part.slice(dot + 1);
+    }
+    if (first < index) covered.set(index, first + 1);
+    else if (r.kind === "DOMAIN-SUFFIX") suffixes.set(host, index);
+  });
+  return covered;
+});
 const shownRules = computed(() =>
   p.rules
     .map((r, i) => ({ r, i }))
     .filter(({ r }) =>
-      [r.value, kinds[r.kind], nameOf(r.target)]
+      [r.value, r.kind, kinds[r.kind], r.target, nameOf(r.target)]
         .join(" ")
         .toLowerCase()
         .includes(ruleSearch.value.toLowerCase().trim()),
@@ -318,6 +342,10 @@ function withProgress(op:string,data:unknown,set:(msg:string)=>void) {
 }
 async function kernelAction(kind: string, action: string) {
   if (updating.value) return;
+  if (action !== "info" && packing.value) {
+    notice("请等待规则更新完成", true);
+    return;
+  }
   updating.value = kind;
   versionText[kind] = (
     {
@@ -397,7 +425,9 @@ const log = (s: string) => {
 let timeout = 0,
   revision = 0,
   polling = false,
+  pollPending = false,
   lastTime = 0,
+  switchCheck = 0,
   queued = Promise.resolve();
 function notice(s: string, bad = false) {
   toast.value = s;
@@ -473,6 +503,7 @@ function change(i: number) {
   if ((i === 4 || i === 0) && running.value) {if(i===0)lastTime=0;void poll();}
   if (i === 4 || i === 6) void readProxyHints();
   filter.value = "";
+  routeScope.value = "";
   document.querySelector("main")?.scrollTo(0, 0);
 }
 function canEdit() {
@@ -509,6 +540,9 @@ function config(
     interval: p.interval,
     tolerance: p.tolerance,
     chinaRules: p.chinaRules,
+    worldList: p.worldList,
+    cnLookup: p.cnLookup,
+    tcpRace: p.tcpRace,
     aiTarget: p.aiTarget,
     aiBackup: p.aiBackup,
     aiHealth: p.aiHealth,
@@ -627,14 +661,34 @@ async function sendNodes(op:string,text:string){
   }
   return api(op,text)
 }
-const connections = computed(() =>
-  (stats.value.rows || []).filter((r: Obj) =>
-    [r.process, r.host, r.ip, r.network, r.rule, r.match, nameOf(r.via)]
-      .join(" ")
-      .toLowerCase()
-      .includes(filter.value.toLowerCase()),
-  ),
-);
+async function liveRoutes() {
+  change(4);
+  await nextTick();
+  document.getElementById("liveRoutes")?.scrollIntoView({ block: "start" });
+}
+const providerLabels = new Map([
+  ["CN-Domain", "国内域名"], ["CN-IP", "国内 IP"], ["World-Domain", "境外域名"],
+  ["AI-CN", "国内 AI"], ["AI-World", "境外 AI"],
+]);
+const matchLabel = (r: Obj) => {
+  if (r.rule === "Match") return "默认兜底";
+  if (r.rule === "SubRules") return r.match?.startsWith("(OR,((NETWORK,udp)") ? "直连模式" : "全局模式";
+  return r.rule === "RuleSet" ? providerLabels.get(r.match) || r.rule : r.rule;
+};
+const connections = computed(() => {
+  const term = filter.value.trim().toLowerCase();
+  return (stats.value.rows || []).filter((r: Obj) => {
+    if (routeScope.value === "direct" && r.via !== "DIRECT") return false;
+    if (routeScope.value === "proxy" && !names.value.has(r.via)) return false;
+    if (routeScope.value === "default" && r.rule !== "Match") return false;
+    if (routeScope.value === "global" && matchLabel(r) !== "全局模式") return false;
+    if (routeScope.value === "world" && !(r.rule === "RuleSet" && r.match === "World-Domain")) return false;
+    if (routeScope.value === "china" && !(r.rule === "RuleSet" && ["CN-Domain","CN-IP"].includes(r.match))) return false;
+    return !term || [r.process, r.host, r.ip, r.port, r.network, r.rule, r.match,
+      matchLabel(r), r.via, nameOf(r.via), r.via === "DIRECT" ? "直连" : ""]
+      .join(" ").toLowerCase().includes(term);
+  });
+});
 const ping = (n: NodeInfo) =>
   blocked(n)
     ? isV6(n.cfg) && !p.ipv6
@@ -655,7 +709,7 @@ const targetTip = computed(() =>
     ? (p.chinaRules
         ? "局域网直连，自定义规则优先于国内直连规则，未匹配流量"
         : "局域网直连，未匹配流量") + nameOf(p.unmatched)
-    : "除本机与局域网外，接入流量均走代理",
+    : p.mode === "direct" ? "本地代理保持运行，所有接入流量直连" : "除本机与局域网外，接入流量均走代理",
 );
 function resetFilter() {
   fav.value = false;
@@ -771,7 +825,8 @@ function importNow(sub?: Sub,automatic=false) {
           n.name,
           n.cfg.type,
           n.cfg.server,
-          n.cfg.port,
+          // Older HY2 imports stored the first hopping port as the base port.
+          n.cfg.type === "hysteria2" && n.cfg.ports ? n.cfg.ports : n.cfg.port,
           // A subscription may rotate credentials without changing the endpoint.
         ]);
       const byEndpoint = new Map<string, NodeInfo | null>();
@@ -805,6 +860,9 @@ function importNow(sub?: Sub,automatic=false) {
           ? "节点已存在，无需重复导入"
           : "未识别到可用节点，请检查格式或订阅内容"),
       );
+    // The canonical dedup key contains a second copy of all credentials.
+    // Matching is complete; do not retain this string for the UI session.
+    for (const n of nodes) n.key = "";
     const merged = other.concat(nodes);
     const ids = new Set(merged.map(n => n.id));
     if (remote && bad && before.some(n => !ids.has(n.id)))
@@ -867,7 +925,7 @@ function importNow(sub?: Sub,automatic=false) {
 }
 function toggleAI() {
   const enable = !p.globalAI;
-  const changeMode = enable && p.mode === "all";
+  const changeMode = enable && p.mode !== "rule";
   const apply = async () => {
     const live = running.value;
     if (live) {
@@ -893,54 +951,55 @@ function toggleAI() {
     );
   else void apply();
 }
-const routingPreset = computed(() =>
-  p.mode === "all"
-    ? "all"
-    : p.unmatched === "DIRECT"
-      ? "list"
-      : p.chinaRules
-        ? "china"
-        : "custom",
-);
+const presets = [
+  ["china", "绕过大陆", "国内直连，未收录域名查 IP，其他走代理"],
+  ["world", "境外名单", "收录的境外域名走代理，其余默认直连"],
+  ["list", "仅指定代理", "仅按手动和 AI 规则代理，其他直连"],
+  ["custom", "自定义优先", "不查地区库，未匹配流量走主线路"],
+  ["all", "全局代理", "本机和局域网直连，其余走代理"],
+  ["direct", "全部直连", "保留本地端口，接入流量全部直连"],
+];
+const worldOnly = computed(() => p.chinaRules && p.worldList && p.unmatched === "DIRECT");
+const rulePreset = computed(() => worldOnly.value ? "world"
+  : p.unmatched === "DIRECT" ? "list" : p.chinaRules ? "china" : "custom");
+const routingPreset = computed(() => p.mode === "rule" ? rulePreset.value : p.mode);
+const presetLabel = computed(() => presets.find(([key]) => key === routingPreset.value)?.[1] || "规则");
 let routeRevision = 0;
-async function switchMode(next: string) {
-  if (busy.value || p.mode === next || !["rule", "all"].includes(next)) return;
-  if (!running.value) {
+async function switchMode(next: string, world?: boolean) {
+  if (busy.value || !["rule", "all", "direct"].includes(next)) return;
+  if (next === p.mode && (world === undefined || world === worldOnly.value)) return;
+  const apply = () => {
     p.mode = next;
-    return;
-  }
+    if (world !== undefined) {
+      p.worldList = world;
+      p.unmatched = world ? "DIRECT" : "NEXUS";
+    }
+  };
+  if (!running.value) return apply();
   await task("切换路由", async () => {
-    await api("routeMode", next);
+    await api("routeMode", world === undefined ? next : { mode: next, worldList: world });
+    const wasDirect = p.mode === "direct";
     routeRevision++;
-    p.mode = next;
+    apply();
     diagnostics.value = [];
-    notice(
-      "已切换到" + (next === "rule" ? "规则" : "全局") + "模式 · 仅新连接生效",
-    );
+    if (wasDirect && next !== "direct") void check();
+    notice("已切换到「" + presetLabel.value + "」· 仅新连接生效");
   });
 }
 function presetAllowed(key: string) {
-  return (
-    !busy.value &&
-    (!running.value ||
-      key === "all" ||
-      key ===
-        (p.unmatched === "DIRECT" ? "list" : p.chinaRules ? "china" : "custom"))
-  );
+  return !busy.value && (!running.value || key === "all" || key === "direct" ||
+    key === rulePreset.value || (["china", "world"].includes(key) &&
+      ["china", "world"].includes(rulePreset.value)));
 }
 function usePreset(key: string) {
   if (!presetAllowed(key)) return;
-  if (running.value) {
-    void switchMode(key === "all" ? "all" : "rule");
-    return;
-  }
-  if (key === "all") {
-    p.mode = "all";
-    return;
-  }
+  if (key === "all" || key === "direct") return void switchMode(key);
+  const geo = key === "china" || key === "world";
+  if (running.value) return void switchMode("rule", geo ? key === "world" : undefined);
   p.mode = "rule";
-  p.chinaRules = key === "china";
-  p.unmatched = key === "list" ? "DIRECT" : "NEXUS";
+  p.chinaRules = geo;
+  p.worldList = key === "world";
+  p.unmatched = key === "list" || key === "world" ? "DIRECT" : "NEXUS";
 }
 const diagnostics = ref<Obj[]>([]),
   diagnosing = ref(false),
@@ -975,6 +1034,29 @@ watch(
     if (!id || id === "NEXUS" || p.aiBackup === id) p.aiBackup = "";
   },
 );
+const routeSamples = shallowRef<Obj[]>([]);
+const checkingRoutes = ref(false);
+let sampleEpoch = 0;
+watch([running, routingPreset, () => p.selected, () => stats.value.now,
+  () => stats.value.generation, () => stats.value.rulesRevision], () => {
+  sampleEpoch++;
+  routeSamples.value = [];
+});
+async function checkRoutes() {
+  if (!running.value || checkingRoutes.value) return;
+  const epoch = sampleEpoch, route = routeRevision;
+  checkingRoutes.value = true;
+  routeSamples.value = [];
+  try {
+    const rows = await api("checkRoutes");
+    if (epoch === sampleEpoch && route === routeRevision) routeSamples.value = rows;
+    else if (running.value) notice("线路或规则有变动，请重新实测");
+  } catch (e) {
+    if (epoch === sampleEpoch) warn(e);
+  } finally {
+    checkingRoutes.value = false;
+  }
+}
 async function diagnose() {
   if (!running.value || diagnosing.value) return;
   const epoch = revision;
@@ -1202,6 +1284,9 @@ async function measure(items: NodeInfo[], bandwidth = false) {
   }
 }
 function resetStats() {
+  clearTimeout(switchCheck);
+  checking.value = false;
+  probeError.value = "";
   diagnostics.value = [];
   stats.value = {};
   rates.value = [0, 0];
@@ -1211,9 +1296,13 @@ function resetStats() {
   elapsed.value = "00:00:00";
 }
 async function check() {
-  if (!running.value || checking.value) return;
+  if (!running.value || checking.value || p.mode === "direct") return;
   const epoch = revision;
+  const measuredAt = selected.value?.time;
+  clearTimeout(switchCheck);
   checking.value = true;
+  verified.value = undefined;
+  probeError.value = "";
   try {
     const res = await api("check"),
       v = res.ms;
@@ -1226,6 +1315,7 @@ async function check() {
         (v || !selected.value?.ping) &&
         p.policy === "select" &&
         selected.value &&
+        selected.value.time === measuredAt &&
         !delayIds.has(selected.value.id) &&
         busy.value !== "双核对测"
       ) {
@@ -1244,26 +1334,47 @@ async function check() {
       );
     }
   } catch (e) {
-    if (epoch === revision) warn(e);
+    if (epoch === revision) {
+      verified.value = 0;
+      probeError.value = "验证未完成";
+      warn(e);
+    }
   } finally {
     if (epoch === revision) checking.value = false;
   }
 }
-async function poll() {
+const statusKind = () => page.value === 4 ? true : page.value === 0 ? false : "idle";
+async function poll(periodic = false) {
+  if (polling) {
+    // Coalesce explicit requests (page changes, tray disconnect, hot reload).
+    // Periodic ticks alone must never build a backlog.
+    if (!periodic) pollPending = true;
+    return;
+  }
   if (
-    polling ||
     busy.value === "连接中" ||
     busy.value === "断开中" ||
     !ready.value
   )
     return;
   polling = true;
-  const epoch = revision,routeEpoch=routeRevision;
+  const epoch = revision, routeEpoch = routeRevision, kind = statusKind();
   try {
-    const s = await api("status", page.value === 4);
-    if (epoch !== revision || s.mode && routeEpoch!==routeRevision) return;
+    const s = await api("status", kind);
+    if (epoch !== revision || (s.mode && routeEpoch !== routeRevision)) return;
+    // Never apply an idle snapshot to the traffic chart or connection list.
+    if (s.running && kind !== statusKind()) {
+      pollPending = true;
+      if (s.error) notice(s.error, true);
+      return;
+    }
     if (s.error) notice(s.error, true);
-    if (s.running && s.mode && !busy.value && s.mode!==p.mode) p.mode=s.mode;
+    if (s.running && s.mode && !busy.value) {
+      p.mode = s.mode;
+      if (typeof s.worldList === "boolean") p.worldList = s.worldList;
+      if (typeof s.chinaRules === "boolean") p.chinaRules = s.chinaRules;
+      if (s.unmatched) p.unmatched = s.unmatched;
+    }
     if (!s.running) {
       if (running.value) {
         running.value = false;
@@ -1283,11 +1394,10 @@ async function poll() {
     }
     const t = Date.now(),
       dt = (t - lastTime) / 1000;
-    if(page.value===0 && (!lastTime||dt>=5)) {
-      rates.value=s.rates||[0,0];
-      if(dt>=5)history.value=Array.from({length:61},()=>[0,0]);
-    }
-    if (lastTime && dt > 0 && dt < 5 && page.value === 0) {
+    if (kind === false && (!lastTime || dt >= 5 || stats.value.down == null)) {
+      rates.value = s.rates || [0, 0];
+      if (dt >= 5) history.value = Array.from({ length: 61 }, () => [0, 0]);
+    } else if (kind === false && dt > 0) {
       rates.value = s.rates || ["down", "up"].map((k) =>
         Math.max(0, (s[k] - stats.value[k]) / dt),
       );
@@ -1303,10 +1413,18 @@ async function poll() {
       checking.value=false;
       diagnostics.value = [];
       verified.value = undefined;
+      probeError.value = "";
       log("主线路已切换：" + nameOf(s.now));
+      const current = revision;
+      clearTimeout(switchCheck);
+      // Debounce rapid changes in automatic policy groups.
+      switchCheck = window.setTimeout(() => {
+        if (current === revision && running.value && !inTray && !document.hidden && !checking.value)
+          void check();
+      }, 1200);
     }
     lastTime = t;
-    if (p.aiBackup && !s.aiNow && s.generation === stats.value.generation)
+    if (kind !== true && p.aiBackup && s.generation === stats.value.generation)
       s.aiNow = stats.value.aiNow;
     stats.value = s;
     running.value = true;
@@ -1319,17 +1437,27 @@ async function poll() {
       .map((x) => String(x).padStart(2, "0"))
       .join(":");
   } catch {
-    if (running.value) stats.value = { ...stats.value, offline: true };
+    if (running.value && epoch === revision && routeEpoch === routeRevision) {
+      stats.value = { ...stats.value, offline: true };
+      lastTime = Date.now();
+    }
   } finally {
     polling = false;
+    if (pollPending) {
+      pollPending = false;
+      void poll();
+    }
   }
 }
 async function connect(hot = false) {
-  if (!selected.value) {
-    startImport();
+  const on = running.value;
+  if (!on && !selected.value) {
+    if (p.nodes.length) {
+      pickList();
+      notice("当前节点不存在，请重新选择节点", true);
+    } else startImport();
     return;
   }
-  const on = running.value;
   await task(on ? "断开中" : "连接中", async () => {
     revision++;
     checking.value = false;
@@ -1446,7 +1574,25 @@ function addRule() {
   const k = rule.kind;
   let v = rule.value.trim();
   if (k === "NETWORK") v = v.toUpperCase();
-  if (k === "DOMAIN-SUFFIX") v = v.replace(/^(\*\.)/, "");
+  if (k === "DOMAIN" || k === "DOMAIN-SUFFIX") {
+    try {
+      if (/^https?:\/\//i.test(v)) {
+        const url = new URL(v);
+        if (url.username || url.password) throw Error();
+        v = url.hostname;
+      }
+      if (k === "DOMAIN-SUFFIX") v = v.replace(/^[*+]?\./, "");
+      v = serverHost(v).replace(/\.$/, "");
+      if (v.includes(":") || /^\d+(\.\d+){3}$/.test(v)) {
+        msg.value = "请改用「IP 网段」，单个 IPv4 加 /32，IPv6 加 /128";
+        return;
+      }
+    } catch {
+      msg.value = "请输入有效域名或不含账号密码的网页地址";
+      return;
+    }
+  }
+  if (k === "DST-PORT" && /^\d+$/.test(v)) v = String(Number(v));
   if (
     !v ||
     /[\r\n,]/.test(v) ||
@@ -1568,6 +1714,9 @@ watch(
     p.unmatched,
     p.autoLocation,
     p.chinaRules,
+    p.worldList,
+    p.cnLookup,
+    p.tcpRace,
     p.aiTarget,
     p.aiBackup,
     p.aiHealth,
@@ -1655,13 +1804,13 @@ async function inspect(n: NodeInfo, quality = false, auto = false) {
 let autoId = "";
 watch(
   () => [
-    running.value && p.autoLocation ? stats.value.now : "",
+    running.value && p.mode !== "direct" && p.autoLocation ? stats.value.now : "",
     inspecting.value,
     testing.value,
     busy.value,
   ],
   () => {
-    const id = running.value && p.autoLocation ? stats.value.now : "";
+    const id = running.value && p.mode !== "direct" && p.autoLocation ? stats.value.now : "";
     if (!id) {
       autoId = "";
       return;
@@ -1686,23 +1835,32 @@ const pack = ref<Obj>({}),
   packing = ref(""),packText=ref(""),packFailed=ref(false);
 async function ruleAction(action: string) {
   if (packing.value) return;
+  if (action !== "info" && updating.value) {
+    notice("请等待版本检查或更新完成", true);
+    return;
+  }
   packing.value = action;
   try {
-    const prev = pack.value.rev;
-    packFailed.value=false;packText.value="";
-    pack.value=action==="info"?await api("rulepack",action):await withProgress("rulepack",action,s=>packText.value=s);
-    if(action!=="info"){
-      packText.value=running.value && (p.chinaRules||p.globalAI)?"热加载完成，内核已回读条数，新连接立即生效":"已校验并保存规则";
-      if(running.value)void poll();
+    const prev = pack.value;
+    packFailed.value = false;
+    packText.value = "";
+    const result = action === "info" ? await api("rulepack", action)
+      : await withProgress("rulepack", action, s => packText.value = s);
+    pack.value = result;
+    if (action !== "info") {
+      if (result.changed > 0) {
+        routeRevision++;
+        diagnostics.value = [];
+      }
+      const same = prev.rev === result.rev && !prev.incomplete && !prev.fallback;
+      const title = action === "reset" ? "已恢复内置规则" : same ? "规则已是最新" : "规则已更新";
+      const applied = result.changed ? `热加载 ${result.changed} 个规则集` : "无需重新加载";
+      packText.value = result.mounted
+        ? `${title} · ${applied}，内核已核对 ${result.mounted} 个规则集。已有连接保持原线路。`
+        : `${title} · 当前未加载规则集，下次启用时生效。`;
+      if (running.value) void poll();
+      notice(title);
     }
-    if (action !== "info")
-      notice(
-        action === "reset"
-          ? "已恢复内置规则"
-          : prev === pack.value.rev
-            ? "已是最新规则"
-            : "已更新国内直连规则",
-      );
   } catch (e) {
     packFailed.value=true;packText.value=String(e);warn(e);
   } finally {
@@ -1711,7 +1869,7 @@ async function ruleAction(action: string) {
 }
 async function ruleLicense() {
   try {
-    licenseTitle.value = "MetaCubeX/meta-rules-dat · 许可";
+    licenseTitle.value = "分流规则与解码组件许可";
     license.value = await api("rulesLicense");
     open("license");
   } catch (e) {
@@ -1883,7 +2041,7 @@ function saveNode() {
     const next = { ...n, name, cfg };
     if (n.source && !n.origin) next.origin = { name: n.name, cfg: n.cfg };
     if (changed) {
-      if (!n.source) next.key = nodeKey(cfg);
+      next.key = "";
       clearResults(next, false);
     }
     if (next.origin && next.origin.name === name && nodeKey(next.origin.cfg) === nodeKey(cfg))
@@ -2129,6 +2287,7 @@ onMounted(async () => {
     if (data) {
       Object.assign(p, data);
       for (const n of p.nodes) {
+        n.key = "";
         n.name = restoredName(n);
         if (data.latencyVersion===2 && p.realDelay && n.latency?.cold) n.ping=n.latency.cold;
         if (n.origin) n.origin.name = restoredName(n.origin);
@@ -2199,7 +2358,7 @@ onMounted(async () => {
       lastTick=now;
       if(!running.value||document.hidden||inTray)return;
       if(revalidate&&navigator.onLine&&now-lastCheck>=30000&&!onlineTimer)resume();
-      if(page.value===0||page.value===4||now-lastTime>=5000) void poll();
+      if(page.value===0||page.value===4||now-lastTime>=5000) void poll(true);
     }, 1000);
   } catch (e) {
     fatal.value = String(e);
@@ -2245,6 +2404,7 @@ onMounted(async () => {
         <h1>{{ nav[page][0] }}</h1>
         <div class="row">
           <button
+            v-if="!running || p.mode !== 'direct'"
             class="light location"
             :title="
               active
@@ -2320,6 +2480,7 @@ onMounted(async () => {
               <Flag
                 v-if="
                   running &&
+                  p.mode !== 'direct' &&
                   activeReport?.code &&
                   activeReport.time >= since &&
                   (!inspecting ||
@@ -2332,9 +2493,10 @@ onMounted(async () => {
             </button>
             <div
               class="row info"
-              :title="running ? '连接验证 · 内核延迟' : delayLabel"
+              :title="running ? targetTip : delayLabel"
             >
-              <template v-if="active"
+              <template v-if="running && p.mode === 'direct'"><Route />全部直连 · 主线路待命<em /><Clock3 />{{ elapsed }}</template>
+              <template v-else-if="active"
                 ><RadioTower />{{ protocol(active) }} {{ transportName(active)
                 }}<em />{{
                   running
@@ -2368,7 +2530,7 @@ onMounted(async () => {
           class="notice"
           v-if="
             running &&
-            (verified === 0 ||
+            ((verified === 0 && p.mode !== 'direct') ||
               stats.offline ||
               (p.system && stats.system === false))
           "
@@ -2382,7 +2544,7 @@ onMounted(async () => {
                   (probeError || "检测失败") +
                   "，请尝试其他节点或再次验证。"
           }}</span
-          ><button class="outline" :disabled="checking" @click="check">
+          ><button v-if="p.mode !== 'direct'" class="outline" :disabled="checking" @click="check">
             重新检测
           </button>
         </div>
@@ -2437,15 +2599,15 @@ onMounted(async () => {
               </button>
             </div>
             <div class="setting" :title="targetTip">
-              <span><Route />路由模式</span>
-              <div class="seg">
+              <span><Route />{{ presetLabel }}</span>
+              <div class="seg overviewModes">
                 <button
-                  v-for="m in ['rule', 'all']"
+                  v-for="m in ['rule', 'all', 'direct']" :key="m"
                   :class="{ sel: p.mode === m }"
                   :disabled="!!busy"
                   @click="switchMode(m)"
                 >
-                  {{ m === "rule" ? "规则" : "全局" }}
+                  {{ m === "rule" ? "规则" : m === "direct" ? "直连" : "全局" }}
                 </button>
               </div>
             </div>
@@ -2876,17 +3038,16 @@ onMounted(async () => {
             <h2><Route />分流预设</h2>
             <small>{{
               running
-                ? "规则 / 全局可直接切换，新连接生效。更换规则集请先断开。"
-                : "保留已有自定义规则"
+                ? "当前：" + presetLabel + " · 切换仅影响新连接，灰色预设需断开后选择"
+                : "保留自定义规则、AI 设置和节点选择"
             }}</small>
           </div>
           <div class="routePresets">
             <button
-              v-for="opt in [
-                ['china', '绕过大陆', '国内直连，其他走代理'],
-                ['list', '仅指定代理', '只代理指定目标，其余直连'],
-                ['all', '全局代理', '除本机与局域网外，全部走代理'],
-              ]"
+              v-for="opt in presets"
+              :key="opt[0]"
+              :aria-pressed="routingPreset === opt[0]"
+              :title="!presetAllowed(opt[0]) && running ? '断开代理后可选' : opt[2]"
               :class="{ current: routingPreset === opt[0] }"
               :disabled="!presetAllowed(opt[0])"
               @click="usePreset(opt[0])"
@@ -2895,6 +3056,9 @@ onMounted(async () => {
               ><small>{{ opt[2] }}</small>
             </button>
           </div>
+          <small class="routeNote" v-if="routingPreset === 'world'">
+            <Info />自定义和 AI 规则优先。未收录的境外域名、直接访问的公网 IP 也会直连。如需默认代理，请选「绕过大陆」。
+          </small>
         </div>
         <div class="card options aiRule">
           <div class="space">
@@ -2912,7 +3076,7 @@ onMounted(async () => {
             </button>
           </div>
           <small
-            >{{ p.globalAI ? "已启用 · " : "" }}规则模式：境外 AI
+            >{{ p.mode === "direct" ? "直连模式下暂停 · " : p.globalAI ? "已启用 · " : "" }}规则模式：境外 AI
             走代理，已识别的大陆 AI
             直连，其余流量保持原规则。手动规则优先。</small
           >
@@ -3023,8 +3187,8 @@ onMounted(async () => {
               <button
                 class="link"
                 v-if="pack.rev && (!pack.builtin || pack.fallback)"
-                :disabled="!!packing"
-                @click="ruleAction('reset')"
+                :disabled="!!packing || !!updating"
+                @click="confirm('用内置规则替换已下载的规则库？自定义规则和节点不会改变。', () => ruleAction('reset'), '恢复内置')"
               >
                 恢复内置
               </button>
@@ -3034,25 +3198,25 @@ onMounted(async () => {
                 @click="ruleAction('update')"
               >
                 <RefreshCw :class="{ spin: !!packing }" />{{
-                  packing ? "读取中…" : "一键更新规则"
+                  packing === "update" ? "更新中…" : packing === "reset" ? "恢复中…" : packing ? "读取中…" : "一键更新规则"
                 }}
               </button>
             </div>
           </div>
           <div class="setting">
             <div>
-              MetaCubeX / meta-rules-dat
-              <small role="status" v-if="packText" :class="packFailed?'bad':'blue'">{{packText}}</small>
-              <button class="link" @click="ruleLicense">许可</button>
-              <small v-if="pack.rev" :title="pack.rev"
-                >{{ pack.builtin ? "内置" : "已更新" }} ·
-                {{ pack.date.slice(0, 10) }} · {{ pack.rev.slice(0, 7) }} ·
-                {{ pack.domains.toLocaleString() }} 条域名 ·
-                {{ pack.ips.toLocaleString() }} 条 IP 网段 · {{ (pack.world || 0).toLocaleString() }} 条境外域名</small
-              >
-              <small v-if="pack.fallback" class="bad"
-                >缓存不可用，已回退到内置规则。</small
-              >
+              <div class="row ruleSource">
+                MetaCubeX / meta-rules-dat
+                <button class="link" @click="ruleLicense">许可</button>
+              </div>
+              <small v-if="pack.rev" :title="pack.rev">
+                {{ pack.builtin ? "内置" : "本地版本" }} · {{ pack.date.slice(0, 10) }} · {{ pack.rev.slice(0, 7) }}
+                <template v-if="running && stats.rulesRevision && !stats.offline">
+                  · 内核版本 {{ stats.rulesRevision.slice(0, 7) }}
+                </template>
+              </small>
+              <small v-if="pack.fallback" class="bad">缓存不可用，已回退到内置规则。</small>
+              <small v-else-if="pack.incomplete">旧缓存缺少部分规则，暂用内置库补齐。请点击更新。</small>
             </div>
             <button
               class="toggle"
@@ -3061,24 +3225,56 @@ onMounted(async () => {
               :aria-checked="p.chinaRules"
               :class="{ checked: p.chinaRules }"
               :disabled="locked"
-              @click="p.chinaRules = !p.chinaRules"
+              @click="p.chinaRules = !p.chinaRules; p.worldList = false"
             >
               <i />
             </button>
           </div>
-          <small
-            >{{
-              p.mode === "all"
-                ? "全局模式不分国内外，局域网及本地直连。"
-                : !p.chinaRules
-                  ? "国内直连规则已关闭。"
-                  : running &&
-                      stats.rulesRevision &&
-                      stats.rulesRevision !== pack.rev
-                    ? "规则已更换，断开再连接后生效。"
-                    : "先匹配国内域名和已知 IP，境外域名走主线路。两库均未命中时再解析 IP 复核；手动和 AI 规则优先。"
-            }}更新从 GitHub 拉取，不覆盖手动规则。</small
-          >
+          <div class="ruleFacts" v-if="pack.rev">
+            <span>国内域名 <b>{{ pack.domains.toLocaleString() }}</b></span>
+            <span>国内 IP 网段 <b>{{ pack.ips.toLocaleString() }}</b></span>
+            <span>境外域名 <b>{{ pack.world.toLocaleString() }}</b></span>
+          </div>
+          <small role="status" v-if="packText" class="ruleResult" :class="packFailed ? 'bad' : 'blue'">{{ packText }}</small>
+          <div class="space ruleState">
+            <small>{{
+              p.mode === "all" ? "全局模式下暂停国内直连规则。"
+              : p.mode === "direct" ? "直连模式下暂停所有分流规则。"
+              : !p.chinaRules ? "国内直连规则已关闭。"
+              : running && stats.offline ? "内核暂时无响应，无法确认分流状态。"
+              : running && stats.rulesRevision && stats.rulesRevision !== pack.rev ? "内核与本地版本不同，请重新更新或断开重连。"
+              : worldOnly ? "国内域名和已知国内 IP 优先直连。仅命中境外名单才走主线路，未收录域名不做分流 IP 复核。"
+              : p.unmatched === "DIRECT" ? "未匹配流量设为直连，境外域名库不参与匹配。"
+              : "先查国内域名和已知 IP，再查境外域名；未命中时解析 IP 复核。"
+            }}更新不覆盖手动规则。</small>
+            <button v-if="running" class="link" @click="liveRoutes"><Activity />查看分流实况</button>
+          </div>
+          <div class="space lookupChoice" v-if="routingPreset === 'china'">
+            <div>
+              <b>未收录域名 · IP 复核</b>
+              <small>{{ p.cnLookup === "proxy" ? "通过代理查询 IP，结果受代理出口和 DNS 可用性影响。" : "用系统和国内 DNS 查询，命中国内 IP 才直连。未分类域名可能被本地 DNS 看到。" }}{{ running ? "断开后可修改。" : "" }}</small>
+            </div>
+            <select v-model="p.cnLookup" aria-label="未收录域名的 DNS" :disabled="locked">
+              <option value="local">本地复核（推荐）</option>
+              <option value="proxy">代理复核</option>
+            </select>
+          </div>
+          <template v-if="running">
+            <div class="space lookupChoice">
+              <small>经当前入口向百度、QQ、哔哩哔哩、百度香港、Gstatic 和 example.org 发起 HTTPS 请求。耗时为隧道建立和 TLS 握手时间。</small>
+              <button class="light" @click="checkRoutes" :disabled="checkingRoutes || !!busy || stats.offline">
+                <Activity />{{ checkingRoutes ? "实测中…" : "实测分流" }}
+              </button>
+            </div>
+            <div v-if="routeSamples.length" class="routeChecks" aria-live="polite">
+              <div v-for="row in routeSamples" :key="row.host">
+                <span>{{ row.host }}<small v-if="row.ip">{{ row.ip }}</small></span>
+                <b :class="row.exit === 'PROXY' ? 'blue' : row.exit === 'DIRECT' ? 'good' : 'bad'">{{ row.exit || '未捕获' }}</b>
+                <span :title="row.match || row.rule">{{ row.rule ? matchLabel(row) : '—' }}</span>
+                <span :class="{ bad: row.error }">{{ row.error || (row.ms + ' ms · HTTP ' + row.http) }}</span>
+              </div>
+            </div>
+          </template>
         </div>
         <div class="notice">
           <Info />{{
@@ -3103,21 +3299,25 @@ onMounted(async () => {
               >
                 全局
               </button>
+              <button :disabled="!!busy" @click="switchMode('direct')" :class="{ sel: p.mode === 'direct' }">直连</button>
             </div>
           </div>
           <div class="tools row ruleTools" v-if="p.mode === 'rule'">
             <label class="search grow"
               ><Search /><input
                 v-model="ruleSearch"
-                placeholder="查找域名、进程、端口或目标"
+                placeholder="搜索自定义规则、进程、端口或目标"
             /></label>
             <small>未匹配流量</small
-            ><select v-model="p.unmatched" :disabled="locked">
+            ><select v-model="p.unmatched" @change="p.worldList = false" :disabled="locked">
               <option value="NEXUS">跟随主线路</option>
               <option value="DIRECT">直接连接</option>
             </select>
           </div>
-          <div v-if="p.mode === 'all'" class="notice">
+          <div v-if="p.mode === 'direct'" class="notice">
+            新连接全部直连。手动、AI 和地区规则暂不生效，切回「规则」即可恢复。节点测速与策略组健康检查仍可独立使用节点。
+          </div>
+          <div v-else-if="p.mode === 'all'" class="notice">
             全局模式保留本机和局域网直连，若设有 AI
             固定线路仍会生效。切回「规则」可查看和编辑
             {{ p.rules.length }} 条自定义规则。
@@ -3138,7 +3338,7 @@ onMounted(async () => {
               :class="{ disabledRule: r.enabled === false }"
             >
               <span>{{ i + 1 }}</span><span>{{ kinds[r.kind] }}</span
-              ><span class="cut" :title="r.value">{{ r.value }}</span
+              ><span class="cut" :title="r.value">{{ r.value }}<small v-if="shadowedRules.has(i)" class="transport bad" title="前面的域名后缀已包含此条件。如需例外，请将本条上移。">被第 {{ shadowedRules.get(i) }} 条覆盖</small></span
               ><span class="cut" :title="nameOf(r.target)">{{
                 nameOf(r.target)
               }}</span>
@@ -3194,13 +3394,14 @@ onMounted(async () => {
                 </button>
               </div>
             </div>
+            <div v-if="ruleSearch.trim() && !shownRules.length" class="hint">没有匹配的自定义规则，内置规则仍按下方顺序执行。</div>
             <div v-if="p.aiTarget || p.globalAI" class="tr rule muted">
               <span>随后</span><span>AI 分流</span
               ><span>{{
                 p.globalAI ? "境外 AI / 大陆 AI" : "ChatGPT / Codex"
               }}</span
-              ><span class="cut" :title="nameOf(p.aiTarget)"
-                >{{ nameOf(p.aiTarget) }}{{ p.globalAI ? " / 直连" : "" }}</span
+              ><span class="cut" :title="nameOf(p.aiTarget || 'NEXUS')"
+                >{{ nameOf(p.aiTarget || "NEXUS") }}{{ p.globalAI ? " / 直连" : "" }}</span
               ><span>内置</span>
             </div>
             <div v-if="p.chinaRules" class="tr rule muted">
@@ -3208,6 +3409,14 @@ onMounted(async () => {
               ><span>中国大陆域名 / IP</span><span>直接连接</span
               ><span>MetaCubeX</span>
             </div>
+            <template v-if="p.chinaRules && (p.unmatched === 'NEXUS' || worldOnly)">
+              <div class="tr rule muted">
+                <span>随后</span><span>境外名单</span><span>已收录的境外域名</span><span>跟随主线路</span><span>MetaCubeX</span>
+              </div>
+              <div v-if="!worldOnly" class="tr rule muted">
+                <span>复核</span><span>国内 IP</span><span>未命中域名解析为国内 IP</span><span>直接连接</span><span>MetaCubeX</span>
+              </div>
+            </template>
             <div class="tr rule muted">
               <span>最后</span><span>默认规则</span><span>其他流量</span>
               <span>{{ nameOf(p.unmatched) }}</span><span>默认处理方式</span>
@@ -3216,8 +3425,8 @@ onMounted(async () => {
         </div>
         <p class="hint">
           <ListFilter />{{
-            p.mode === "all"
-              ? "全局模式下保留本机和局域网直连，自定义规则不生效。"
+            p.mode === "direct" ? "直连模式不修改保存的规则。"
+              : p.mode === "all" ? "全局模式下保留本机和局域网直连，自定义规则不生效。"
               : "规则从上到下依次匹配。断开代理后可修改规则。"
           }}
         </p>
@@ -3226,17 +3435,19 @@ onMounted(async () => {
         <div class="card space">
           <div>
             <h2><Activity />{{ running ? "正在运行" : "代理未开启" }}</h2>
-            <p>
+            <p v-if="running && stats.count === undefined">{{ stats.offline ? "暂时无法读取连接信息" : "正在读取内核连接…" }}</p>
+            <p v-else>
               当前连接 {{ stats.count || 0 }}　·　累计下载
               {{ size(stats.down || 0) }}　·　累计上传 {{ size(stats.up || 0) }}
             </p>
           </div>
           <div class="row">
-            <small v-if="verified !== undefined">{{
+            <small v-if="p.mode === 'direct'">直连模式 · 主线路待命</small>
+            <small v-else-if="verified !== undefined">{{
               verified ? verified + " ms" : probeError || "检测失败"
             }}</small><button
               class="outline"
-              :disabled="!running || checking"
+              :disabled="!running || checking || p.mode === 'direct'"
               @click="check"
             >
               <Wifi />{{ checking ? "检测中" : "验证主线路" }}
@@ -3351,13 +3562,25 @@ onMounted(async () => {
             额外尝试公开地址的 WebSocket 握手，未升级不能判定会话故障。</small
           >
         </div>
-        <div class="card table">
-          <div class="tools">
-            <label class="search"
-              ><Search /><input
-                v-model="filter"
-                placeholder="搜索进程、目的地址、命中规则或节点"
+        <div class="card table" id="liveRoutes">
+          <div class="space tools">
+            <h2><Activity />分流实况</h2>
+            <small v-if="stats.offline" class="bad">内核无响应，以下为上次结果</small>
+            <small v-else>{{ connections.length }} / {{ stats.rows?.length || 0 }} 条 · 仅显示内核当前连接，最多 500 条</small>
+          </div>
+          <div class="tools row ruleTools">
+            <label class="search grow"><Search /><input v-model="filter"
+              placeholder="搜索进程、地址、端口、命中规则或节点"
             /></label>
+            <select v-model="routeScope" aria-label="筛选分流结果">
+              <option value="">全部连接</option>
+              <option value="direct">只看直连</option>
+              <option value="proxy">只看代理</option>
+              <option value="china">国内域名 / IP</option>
+              <option value="world">境外名单</option>
+              <option value="default">默认兜底</option>
+              <option value="global">全局模式</option>
+            </select>
           </div>
           <div class="tr conn thead">
             <span>应用</span><span>目的地址</span><span>命中规则</span
@@ -3367,14 +3590,13 @@ onMounted(async () => {
             <span class="cut">{{ r.process || "未知" }}</span><span
               class="cut"
               :title="[r.host,r.ip,r.network].filter(Boolean).join(' · ')"
-              >{{ r.host }}:{{ r.port }}<small class="transport cut">{{r.network?.toUpperCase()}} {{r.ip!==r.host?r.ip:""}}</small></span
+              >{{ r.host?.includes(":") && !r.host.startsWith("[") ? "[" + r.host + "]" : r.host }}:{{ r.port }}<small class="transport cut">{{r.network?.toUpperCase()}} {{r.ip!==r.host?r.ip:""}}</small></span
             ><span class="cut" :title="r.rule + ' · ' + (r.match || '')"
-              >{{ r.match === "CN-Domain" ? "国内域名" : r.match === "CN-IP" ? "国内 IP" : r.match === "World-Domain" ? "境外域名" : r.rule
-              }}<small class="transport cut">{{ r.match }}</small></span
+              >{{ matchLabel(r) }}<small class="transport cut">{{ r.match }}</small></span
             ><span class="cut" :class="{good:r.via==='DIRECT'}" :title="nameOf(r.via)">{{ r.via === "DIRECT" ? "直连 · DIRECT" : nameOf(r.via) }}</span
             ><span>{{ size(r.down) }} / {{ size(r.up) }}</span>
           </div>
-          <div class="empty" v-if="!connections.length">
+          <div class="empty" v-if="!connections.length && (!running || stats.rows)">
             <span class="square"><Activity /></span>
             <h3>暂无匹配的连接</h3>
             <p>仅显示经过代理内核的实时连接，最多展示 500 条。</p>
@@ -3517,7 +3739,7 @@ onMounted(async () => {
             验证主线路。结果仅代表此检测地址的可达性。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.5.14 · Windows x64</span
+            <span>NexusProxy 0.5.18 · Windows x64</span
             ><button
               class="link"
               @click="
@@ -3631,6 +3853,15 @@ onMounted(async () => {
             >
               <i />
             </button>
+          </div>
+          <div class="setting">
+            <div>
+              多地址并发拨号
+              <small>默认按内核策略连接，不再因启用 IPv6 同时尝试全部 IP。若部分地址经常超时，可开启并发以加快回退，但会增加连接数。断开后可修改。</small>
+            </div>
+            <button class="toggle" role="switch" aria-label="多地址并发拨号"
+              :aria-checked="p.tcpRace" :class="{ checked: p.tcpRace }"
+              :disabled="locked" @click="p.tcpRace = !p.tcpRace"><i /></button>
           </div>
           <div class="setting">
             <div>
@@ -3842,7 +4073,7 @@ onMounted(async () => {
             </select>
           </div>
           <div class="releaseInfo">
-            <div class="space"><b>星枢代理 · v0.5.14</b>
+            <div class="space"><b>星枢代理 · v0.5.18</b>
               <div class="row" v-if="p.updateFeed">
                 <button class="outline" :disabled="!!updating" @click="kernelAction('app','check')">检查版本</button>
                 <button v-if="versions.app.available" class="light" :disabled="!!updating" @click="kernelAction('app','update')">下载安装包</button>
@@ -4075,6 +4306,9 @@ onMounted(async () => {
               </optgroup>
             </select></label
           >
+          <p v-if="rule.kind === 'DOMAIN' || rule.kind === 'DOMAIN-SUFFIX'">
+            可粘贴网页地址，只保存域名。{{ rule.kind === 'DOMAIN-SUFFIX' ? "同时匹配该域名及其所有子域名。" : "仅匹配该域名本身。" }}
+          </p>
           <p v-if="rule.kind === 'PROCESS-NAME'">
             仅匹配能识别进程且已进入代理的连接，不强制接管应用。
           </p>

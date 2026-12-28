@@ -88,6 +88,66 @@ fn stable(s: &str) -> R<Version> {
     }
     Ok(v)
 }
+// Called only by the installed uninstaller, before any UI, startup or proxy changes.
+// Never enumerate by wildcard outside our own versioned runtime files.
+pub fn uninstall_runtime() -> i32 {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
+
+    fn plain(meta: &fs::Metadata) -> bool {
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    fn versioned(name: &str, prefix: &str, suffix: &str) -> bool {
+        name.strip_prefix(prefix).and_then(|v| v.strip_suffix(suffix))
+            .is_some_and(|v| stable(v).is_ok())
+    }
+    fn files(path: &Path, pick: impl Fn(&str) -> bool) -> std::io::Result<Vec<PathBuf>> {
+        let mut found = vec![];
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(&pick) {
+                let meta = entry.metadata()?;
+                if meta.is_file() && plain(&meta) { found.push(entry.path()); }
+            }
+        }
+        Ok(found)
+    }
+    fn cleanup(root: &Path) -> std::io::Result<()> {
+        let mut remove = files(root, |n| versioned(n,"mihomo-",".exe") || versioned(n,"xray-",".exe"))?;
+        let cache = root.join("updates");
+        if cache.try_exists()? && plain(&cache.symlink_metadata()?) && cache.is_dir() {
+            remove.extend(files(&cache, |n| versioned(n,"NexusProxy-","-Setup-x64.exe"))?);
+        }
+        remove.extend(files(root, |n| matches!(n,
+            "mihomo-channel.dat" | "mihomo-channel.bak" | "xray-channel.dat" | "xray-channel.bak"))?);
+        // Check for running older portable cores before removing any component.
+        for p in &remove {
+            fs::OpenOptions::new().write(true).share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+        }
+        for p in remove { fs::remove_file(p)?; }
+        if cache.symlink_metadata().is_ok_and(|m| m.is_dir() && plain(&m)) {
+            let _ = fs::remove_dir(cache); // empty only
+        }
+        Ok(())
+    }
+    let root = dir();
+    let installed = root.with_file_name("Programs").join("NexusProxy");
+    if std::env::current_exe().ok().as_ref() != Some(&installed.join("NexusProxy.exe"))
+        || !installed.join("Uninstall.exe").is_file() { return 4; }
+    match root.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Ok(m) if m.is_dir() && plain(&m) => (),
+        _ => return 4,
+    }
+    // Exclusive sharing also protects the proxy recovery helper and portable copies.
+    let guard = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(root.join("proxy.lock"));
+    let Ok(_guard) = guard else { return 2; };
+    if !matches!(root.join("restore.json").try_exists(), Ok(false)) { return 3; }
+    if cleanup(&root).is_err() { return 4; }
+    0
+}
 struct Release {
     version: String,
     url: String,
@@ -194,6 +254,13 @@ impl Kind {
         Ok(v)
     }
     pub fn resolve(self) -> R<(PathBuf, String)> {
+        // An active connection, a probe and the rule validator can cold-start
+        // together. Only one may extract a given core: after verification its
+        // open FILE_SHARE_READ handle deliberately blocks a second replacement.
+        static M_READY: Mutex<()> = Mutex::new(());
+        static X_READY: Mutex<()> = Mutex::new(());
+        let gate = match self { Mihomo => &M_READY, Xray => &X_READY };
+        let _guard = gate.lock().map_err(|_| "内核初始化中断，请重新启动应用")?;
         let (base, h, gz) = self.builtin();
         if let Ok(v) = self.selected() {
             if v != base {

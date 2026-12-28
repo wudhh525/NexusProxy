@@ -1,6 +1,6 @@
 {
   "name": "nexus-proxy",
-  "version": "0.5.14",
+  "version": "0.5.18",
   "type": "module",
   "private": true,
   "scripts": {

@@ -579,6 +579,7 @@ em {
   padding: 4px 13px;
   border-radius: 6px;
 }
+.overviewModes button { padding-inline: 9px; }
 .seg .sel {
   background: var(--card);
   color: var(--brand);
@@ -1119,6 +1120,40 @@ header .location {
   background: var(--fade);
   color: var(--ink);
 }
+.ruleFacts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ruleFacts span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 3px 8px;
+  padding: 9px 12px;
+  font-size: 12px;
+  color: var(--sub);
+  background: var(--fade);
+  border-radius: 9px;
+}
+.ruleFacts b { color: var(--ink); font-size: 14px; font-variant-numeric: tabular-nums }
+.ruleSource, .rulepack > .space { flex-wrap: wrap; gap: 8px }
+.ruleState .link { flex-shrink: 0; color: var(--brand) }
+.lookupChoice { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; font-size: 13px }
+.lookupChoice > :first-child { flex: 1 1 300px }
+.lookupChoice b + small, .routeChecks small { display: block; margin-top: 3px }
+.routeChecks { margin-top: 10px; background: var(--fade); padding: 5px 14px; border-radius: 10px }
+.routeChecks > div { display: grid; align-items: center; gap: 8px; padding: 8px 0; font-size: 13px; grid-template-columns: minmax(0,1.4fr) 88px 1fr 1.3fr; overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
+.routeChecks > div + div { border-top: 1px solid var(--border) }
+.routeChecks > div > :last-child { text-align: right }
+@media (max-width: 950px) {
+  .routeChecks > div { grid-template-columns: minmax(0,1fr) minmax(0,1fr) }
+  .routeChecks b { text-align: right }
+}
+.ruleResult { display: block; margin-bottom: 6px; overflow-wrap: anywhere }
+#liveRoutes { scroll-margin-top: 12px }
 .rulepack .setting {
   margin: 6px 0 10px;
 }
@@ -1248,6 +1283,10 @@ header .location {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
+@media (max-width: 1030px) {
+  .routePresets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overviewModes button { padding-inline: 7px; }
+}
 .routePresets button {
   display: grid;
   gap: 7px;
@@ -1257,6 +1296,18 @@ header .location {
   border: 1px solid var(--border);
   padding: 14px;
 }
+.routePresets button:not(:disabled):hover,
+.routePresets button:focus-visible {
+  border-color: var(--brand);
+  background: var(--light);
+}
+.routeNote {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.6;
+}
+.routeNote svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
 .routePresets button.current {
   color: var(--brand);
   background: var(--light);

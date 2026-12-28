@@ -16,9 +16,15 @@ pub const SUFFIXES: &[&str] = &[
     "chat.com",
 ];
 pub fn is_ai(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let raw = host.trim_end_matches('.');
+    if raw.is_empty() || !raw.contains('.') { return false; }
+    let lower;
+    let h = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = raw.to_ascii_lowercase();
+        lower.as_str()
+    } else { raw };
     matches!(
-        h.as_str(),
+        h,
         "generativelanguage.googleapis.com"
             | "cloudcode-pa.googleapis.com"
             | "aiplatform.googleapis.com"

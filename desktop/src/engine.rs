@@ -140,6 +140,7 @@ fn config(v: &V, ctl: u16, port: u16, secret: &str, probe: bool) -> R<V> {
                 {
                     return Err(format!("分流规则无效或目标节点不存在：{val}"));
                 }
+                let kind = if kind == "IP-CIDR" && val.contains(':') { "IP-CIDR6" } else { kind };
                 rules.push(format!("{kind},{val},{target}"))
             }
         }
@@ -213,8 +214,9 @@ fn config(v: &V, ctl: u16, port: u16, secret: &str, probe: bool) -> R<V> {
             groups.push(json!({"name":"AI-FAILOVER","type":"fallback","proxies":[ai_target,backup],
               "url":format!("https://{host}/"),"expected-status":"200-399","interval":120,"timeout":8000,"lazy":false,"max-failed-times":3}));
         }
-        // Avoid a serial timeout on an unreachable address family.
-        cfg["tcp-concurrent"] = json!(ipv6);
+        // Racing every DNS answer can multiply connection attempts for CDN assets.
+        // Keep dual-stack support independent from full TCP fan-out.
+        cfg["tcp-concurrent"] = json!(v["tcpRace"] == true);
         cfg["disable-keep-alive"] = json!(false);
         cfg["keep-alive-idle"] = json!(30);
         cfg["keep-alive-interval"] = json!(15);
@@ -300,6 +302,11 @@ impl Api {
             .get(format!("{}{path}", self.base))
             .bearer_auth(&self.key)
     }
+    fn flush_dns(&self) {
+        // A previously resolved CDN address must not outlive a routing-policy change.
+        let _ = self.http.post(format!("{}/cache/dns/flush",self.base))
+            .bearer_auth(&self.key).json(&json!({})).send();
+    }
     pub fn get(&self, path: &str) -> R<V> {
         self.req(path)
             .send()
@@ -329,6 +336,7 @@ impl Api {
         match current() {
             Ok(now) if now == id => {
                 if let Some(name)=&self.manual { *name.lock().unwrap()=now; }
+                self.flush_dns();
                 return Ok(());
             },
             Ok(now) if now == before => return Err("切换未生效，仍使用原节点".into()),
@@ -522,8 +530,10 @@ pub struct Engine {
     _job: Job,
     _folder: RunFolder,
     rule_rev: String,
+    providers: Vec<(String, usize)>,
     has_backup: bool,
     alternate_error: Option<String>,
+    world_gate: Option<usize>,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -618,10 +628,10 @@ impl Engine {
         let folder = RunFolder(path);
         let initial_rule = v["mode"] == "rule";
         let mut alternate_error = None;
-        let rule_rev = if probe {
-            String::new()
+        let (rule_rev, providers) = if probe {
+            crate::rules::Mounted::default()
         } else {
-            // A single gate chooses either complete route table. Never replace the running core.
+            // Build both tables once; verified gates switch only new connections.
             let mut other = v.clone();
             other["mode"] = json!(if initial_rule { "all" } else { "rule" });
             let alt = match config(&other, ctl, port, &api.key, false) {
@@ -633,8 +643,14 @@ impl Engine {
             };
             crate::rules::configure(&mut cfg, &folder.0, v, alt)?
         };
-        let providers: Vec<_> = cfg["rule-providers"].as_object().map(|o|o.keys().cloned().collect()).unwrap_or_default();
-        let switchable=cfg["sub-rules"].is_object();
+        let switchable = cfg["sub-rules"].is_object();
+        if !switchable && !probe && v["mode"] == "direct" {
+            return Err("无法加载直连模式，请检查自定义规则和目标节点".into());
+        }
+        let world_gate = cfg["rules"].as_array().and_then(|rows| {
+            rows.windows(3).position(|w| w[0] == "RULE-SET,World-Domain,NEXUS"
+                && w[1] == "MATCH,DIRECT" && w[2] == "RULE-SET,CN-IP,DIRECT").map(|i| i + 1)
+        });
         let mut child = Command::new(exe)
             .arg("-d")
             .arg(&folder.0)
@@ -662,7 +678,9 @@ impl Engine {
             _job: job,
             _folder: folder,
             rule_rev,
+            providers,
             alternate_error,
+            world_gate,
             has_backup: !probe && !text(v, "aiBackup").is_empty(),
         };
         let issue = Arc::new(Mutex::new(String::new()));
@@ -737,20 +755,27 @@ impl Engine {
                 if !issue.lock().unwrap().is_empty() {
                     break;
                 }
-                if !providers.is_empty(){
+                if !e.providers.is_empty() {
                     let status=e.api.get("/providers/rules")?;
-                    let missing=providers.iter().find(|id|{
-                        let min=if id.starts_with("AI-"){50}else{1000};
-                        status["providers"][*id]["ruleCount"].as_u64().unwrap_or(0)<min
-                    });
-                    if let Some(name)=missing{
+                    if let Some((name,n))=e.providers.iter().find(|(name,n)|
+                        status["providers"][name]["ruleCount"].as_u64()!=Some(*n as u64)
+                    ) {
                         if std::time::Instant::now()+Duration::from_millis(100)>=until {
-                            return Err(format!("规则集 {name} 未就绪，未接管系统代理"));
+                            let got=&status["providers"][name]["ruleCount"];
+                            return Err(format!("{name} 未就绪：预期 {n}，内核 {got}，未接管系统代理"));
                         }
-                        thread::sleep(Duration::from_millis(40));continue;
+                        thread::sleep(Duration::from_millis(40));
+                        continue;
                     }
                 }
-                if switchable && initial_rule {e.switch_mode("rule")?;}
+                if switchable {
+                    // The controller can start accepting requests before the routes are installed.
+                    let routes = e.api.get("/rules")?;
+                    if routes["rules"].as_array().is_none_or(Vec::is_empty) { continue; }
+                    e.apply_mode(text(v, "mode"), world_gate.map(|_| {
+                        v["worldList"] == true && v["unmatched"] == "DIRECT"
+                    }), routes)?;
+                }
                 if !probe && e.api.manual.is_some() && e.api.summary::<Choice>("/proxies/NEXUS")?.now!=v["selected"] {
                     return Err("内核选中节点不一致，未接管系统代理".into());
                 }
@@ -764,65 +789,105 @@ impl Engine {
             why
         })
     }
-    pub fn reload(&mut self,pack:&crate::rules::Pack)->R<()>{
-        if self.rule_rev.is_empty(){return Ok(());}
-        let before=self.api.get("/providers/rules")?;
-        pack.copy(&self._folder.0)?;
-        let names = ["CN-Domain","CN-IP","World-Domain","AI-CN","AI-World"];
-        for name in names {
-            if before["providers"].get(name).is_none(){continue;}
+    pub fn reload(&mut self, pack: &crate::rules::Pack) -> R<(usize,usize)> {
+        if self.providers.is_empty() { return Ok((0,0)); }
+        let before = self.api.get("/providers/rules")?;
+        let mut changed = Vec::new();
+        for (name, _) in &self.providers {
+            let (file, bytes, count) = pack.file(name)?;
+            let path = self._folder.0.join(file);
+            let current = &before["providers"][name];
+            let identical = fs::read(&path).is_ok_and(|old| old == bytes);
+            if identical && current["ruleCount"].as_u64() == Some(count as u64) {
+                continue;
+            }
+            // Never expose a truncated MRS to Mihomo's file watcher.
+            write_file(&path, bytes).map_err(|why| format!("{name} 写入失败：{why}"))?;
             self.api.http.put(format!("{}/providers/rules/{name}",self.api.base))
                 .bearer_auth(&self.api.key).json(&json!({})).send()
                 .and_then(|r|r.error_for_status()).map_err(|_|format!("{name} 热加载失败"))?;
+            changed.push(name.as_str());
         }
-        let after=self.api.get("/providers/rules")?;
-        for name in names {
-            if before["providers"].get(name).is_some() &&
-                after["providers"][name]["ruleCount"].as_u64()!=Some(pack.count(name) as u64){
-                return Err(format!("{name} 规则数量回读不一致"));
+        // File watchers can publish changes asynchronously. Require both the
+        // expected count and a fresh generation for a replaced same-size list.
+        let deadline = std::time::Instant::now()+Duration::from_millis(1600);
+        loop {
+            let after = self.api.get("/providers/rules")?;
+            let mut error = None;
+            for (name, _) in &self.providers {
+                let expected = pack.file(name)?.2;
+                let item = &after["providers"][name];
+                let actual = &item["ruleCount"];
+                if actual.as_u64() != Some(expected as u64) {
+                    error = Some(format!("{name}：预期 {expected} 条，内核回读 {actual}"));
+                    break;
+                }
+                let prior = &before["providers"][name];
+                if changed.contains(&name.as_str()) && prior["ruleCount"] == *actual
+                    && prior["updatedAt"].is_string() && prior["updatedAt"] == item["updatedAt"] {
+                    error = Some(format!("{name} 条数相同，但内核未确认新文件"));
+                    break;
+                }
             }
+            let Some(reason) = error else { break };
+            if std::time::Instant::now() >= deadline { return Err(reason); }
+            thread::sleep(Duration::from_millis(80));
         }
+        if !changed.is_empty() { self.api.flush_dns(); }
         self.rule_rev=pack.rev.clone();
-        Ok(())
+        Ok((self.providers.len(), changed.len()))
     }
-    pub fn switch_mode(&self, mode: &str) -> R<()> {
-        if !matches!(mode, "all" | "rule") {
-            return Err("路由模式无效".into());
+    pub fn switch_mode(&self, mode: &str, world: Option<bool>) -> R<()> {
+        self.apply_mode(mode, world, self.api.get("/rules")?)
+    }
+    fn apply_mode(&self, mode: &str, world: Option<bool>, rows: V) -> R<()> {
+        if !matches!(mode, "all" | "rule" | "direct") || (world.is_some() && self.world_gate.is_none()) {
+            return Err("当前未加载此分流策略，请断开后选择预设".into());
         }
         if let Some(why) = &self.alternate_error {
             return Err(why.clone());
         }
-        let gate = || -> R<bool> {
-            let rules = self.api.get("/rules")?;
-            let entry = &rules["rules"][0];
-            if entry["index"] != 0 || entry["proxy"] != "NX-START" {
-                return Err("内核未提供模式开关，未切换".into());
+        let gates = |rows: V| -> R<V> {
+            let mut state = json!({});
+            let mut read_gate = |i: usize, kind: &str, target: &str| -> R<()> {
+                let r = &rows["rules"][i];
+                if r["index"] != i || r["type"] != kind || r["proxy"] != target
+                    || !r["extra"]["disabled"].is_boolean() {
+                    return Err("内核分流开关与配置不一致，请断开后重连".into());
+                }
+                state[i.to_string()] = r["extra"]["disabled"].clone();
+                Ok(())
+            };
+            read_gate(0, "SubRules", "NX-START")?;
+            read_gate(1, "SubRules", "NX-LOCAL")?;
+            if let Some(i) = self.world_gate {
+                if rows["rules"][i-1]["payload"] != "World-Domain" {
+                    return Err("内核未确认境外名单位置，请断开后重连".into());
+                }
+                read_gate(i, "Match", "DIRECT")?;
             }
-            entry["extra"]["disabled"]
-                .as_bool()
-                .ok_or_else(|| "内核无法读取规则状态".into())
+            Ok(state)
         };
-        let disabled = mode == "rule";
-        let before = gate()?;
-        if before == disabled {
-            return Ok(());
+        let before = gates(rows)?;
+        let read = || self.api.get("/rules").and_then(gates);
+        let mut after = before.clone();
+        after["0"] = json!(mode != "all");
+        after["1"] = json!(mode != "direct");
+        if let (Some(i), Some(enabled)) = (self.world_gate, world) {
+            after[i.to_string()] = json!(!enabled);
         }
-        let set = |disable: bool| {
-            self.api
-                .http
-                .patch(format!("{}/rules/disable", self.api.base))
+        if before == after { return Ok(()); }
+        let set = |switches: &V| {
+            self.api.http.patch(format!("{}/rules/disable", self.api.base))
                 .bearer_auth(&self.api.key)
-                .json(&json!({"0":disable}))
-                .send()
-                .and_then(|r| r.error_for_status())
-                .is_ok()
+                .json(switches).send().and_then(|r| r.error_for_status()).is_ok()
         };
-        set(disabled);
-        if gate() == Ok(disabled) {
+        if set(&after) && read().as_ref() == Ok(&after) {
+            self.api.flush_dns();
             return Ok(());
         }
-        set(before);
-        if gate() == Ok(before) {
+        set(&before);
+        if read() == Ok(before) {
             Err("内核未确认切换，已保留原模式".into())
         } else {
             Err("无法确认路由模式，请断开后重连".into())
@@ -907,6 +972,72 @@ impl Api {
     }
 }
 impl Snapshot {
+    // Match the *same* CONNECT by loopback source port while TLS is still open.
+    // Do not confuse a simultaneous browser request to the same host with ours.
+    fn route_sample(&self, tls: &native_tls::TlsConnector, host: &str) -> R<V> {
+        let mut s = std::net::TcpStream::connect_timeout(
+            &([127,0,0,1],self.port).into(), Duration::from_secs(1)
+        ).map_err(|_| "本地代理端口不可用")?;
+        let local = s.local_addr().map_err(err)?.port().to_string();
+        s.set_read_timeout(Some(Duration::from_secs(7))).map_err(err)?;
+        s.set_write_timeout(Some(Duration::from_secs(4))).map_err(err)?;
+        let start = std::time::Instant::now();
+        write!(s,"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").map_err(err)?;
+        let mut header = Vec::new();
+        for b in Read::by_ref(&mut s).take(8192).bytes() {
+            header.push(b.map_err(|_| "代理应答超时或中断")?);
+            if header.ends_with(b"\r\n\r\n") { break; }
+        }
+        if !header.ends_with(b"\r\n\r\n") || !matches!(header.get(9..12), Some(b"200")) {
+            return Err("代理未建立隧道".into());
+        }
+        let stream = tls.connect(host, s);
+        let ms = start.elapsed().as_millis();
+        let mut row = json!({"host":host});
+        if let Ok(live) = self.api.get("/connections") {
+            if let Some(x) = live["connections"].as_array().and_then(|all| all.iter().find(|x|{
+                let m=&x["metadata"];
+                (m["sourcePort"]==local || m["sourcePort"].as_u64().is_some_and(|v|v.to_string()==local))
+                    && m["network"]=="tcp" && m["host"]==host
+            })) {
+                let via = x["chains"][0].as_str().unwrap_or("");
+                row["exit"]=json!(match via {"DIRECT"|"REJECT"=>via, ""=>"未捕获", _=>"PROXY"});
+                row["rule"]=x["rule"].clone();
+                row["match"]=x["rulePayload"].clone();
+                let m=&x["metadata"];
+                let mut ip=text(m,"destinationIP");
+                if ip.is_empty() && via=="DIRECT" {ip=text(m,"remoteDestination");}
+                if ip.parse::<std::net::IpAddr>().is_ok(){row["ip"]=json!(ip);}
+            }
+        }
+        if let Ok(mut stream)=stream {
+            row["ms"]=json!(ms);
+            let mut status=String::new();
+            let path = if host == "www.gstatic.com" { "/generate_204" } else { "/" };
+            if write!(stream,"HEAD {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").is_ok()
+                && BufReader::new(stream.take(1024)).read_line(&mut status).is_ok() && status.starts_with("HTTP/") {
+                row["http"]=json!(status.split_whitespace().nth(1).and_then(|s|s.parse::<u16>().ok()));
+            }
+            if !row["http"].is_number(){row["error"]=json!("HTTP 响应异常");}
+        } else {
+            row["error"]=json!("建连超时或 TLS 验证失败");
+        }
+        Ok(row)
+    }
+    pub fn check_routes(&self) -> R<V> {
+        let tls=native_tls::TlsConnector::new().map_err(|_|"无法初始化系统证书")?;
+        // Fixed public targets; no user credentials, browsing history or redirects.
+        let hosts=["www.baidu.com","www.qq.com","www.bilibili.com","www.baidu.hk","www.gstatic.com","example.org"];
+        std::thread::scope(|scope| {
+            let tls = &tls;
+            let pending: Vec<_> = hosts.into_iter().map(|host| scope.spawn(move || {
+                self.route_sample(tls,host).unwrap_or_else(|why|json!({"host":host,"error":why}))
+            })).collect();
+            let rows = pending.into_iter().map(|t|t.join().map_err(|_|"分流实测中断".to_string()))
+                .collect::<R<Vec<V>>>()?;
+            Ok(V::Array(rows))
+        })
+    }
     pub fn route_choices(&self) -> R<(String, Option<String>)> {
         let main = self.api.summary::<Choice>("/proxies/NEXUS")?.now;
         let backup = if self.has_backup {
@@ -915,6 +1046,20 @@ impl Snapshot {
             None
         };
         Ok((main, backup))
+    }
+    // Settings, node lists and rules do not render traffic. A five-second
+    // poll must not restart the four-second-idle stream or fetch /connections.
+    pub fn idle_status(&self) -> R<V> {
+        let now = if let Some(selected) = &self.api.manual {
+            self.api.get("/version")?;
+            selected.lock().map_err(|_| "无法读取当前节点")?.clone()
+        } else {
+            self.api.summary::<Choice>("/proxies/NEXUS")?.now
+        };
+        Ok(json!({
+            "running": true, "rulesRevision": self.rule_rev, "system": active(self.port),
+            "versions": {"mihomo": self.version, "xray": self.xray}, "now": now
+        }))
     }
     pub fn snapshot(&self, details: bool) -> R<V> {
         let now=match &self.api.manual {
@@ -943,11 +1088,11 @@ impl Snapshot {
         let mut rows = vec![];
         if let Some(all) = c["connections"].as_array() {
             for x in all {
-                if rows.len()>=500 && ai.len()>=20 {break;}
+                if rows.len() >= 500 && ai.len() >= 20 { break; }
                 let m = &x["metadata"];
                 let h = text(m, "host");
                 let relevant = crate::ai::is_ai(h)
-                    || matches!(text(x, "rulePayload"), "AI-World" | "AI-CN")
+                    || (x["rule"] == "RuleSet" && matches!(text(x, "rulePayload"), "AI-World" | "AI-CN"))
                     || x["chains"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|k| k == "AI-FAILOVER"));

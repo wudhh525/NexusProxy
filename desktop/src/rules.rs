@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as V};
 use std::{
     fs,
+    io::Read,
     os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
@@ -12,9 +13,29 @@ use std::{
 };
 const REV: &str = "72a5474a02fc0877e3471fb9fe37c6c9ddc012cd";
 static UPDATE: Mutex<()> = Mutex::new(());
+// Mihomo reports the big-endian entry count from the MRS v1 header.
+// Dumping a domain trie to text can yield fewer lines than that count.
+fn mrs_count(bytes: &[u8], name: &str) -> R<usize> {
+    let mut header = [0_u8; 13];
+    let mut stream = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(bytes, 32 << 20)
+        .map_err(|_| format!("{name} 压缩格式无效"))?;
+    stream.read_exact(&mut header).map_err(|_| format!("{name} 规则头不完整"))?;
+    if &header[..4] != b"MRS\x01" || header[4] != u8::from(name == "CN-IP") {
+        return Err(format!("{name} 规则类型或版本不匹配"));
+    }
+    let n = u64::from_be_bytes(header[5..13].try_into().unwrap());
+    let min = if name.starts_with("AI-") { 50 } else { 1000 };
+    if !(min..=8_000_000).contains(&n) {
+        return Err(format!("{name} 声明条数异常：{n}"));
+    }
+    Ok(n as usize)
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Pack {
     pub rev: String,
+    #[serde(skip)]
+    incomplete: bool,
     date: String,
     domains: Vec<u8>,
     ips: Vec<u8>,
@@ -37,6 +58,7 @@ impl Pack {
     fn builtin() -> Self {
         Self {
             rev: REV.into(),
+            incomplete: false,
             date: "2026-12-22T03:27:53Z".into(),
             domains: include_bytes!("../../rules/geosite.mrs").to_vec(),
             ips: include_bytes!("../../rules/geoip.mrs").to_vec(),
@@ -62,65 +84,110 @@ impl Pack {
         if let Some(mut p) = data {
             if p.world.is_empty() {
                 // Upgrade a four-file cache without replacing its newer CN lists.
+                p.incomplete = true;
                 p.world = include_bytes!("../../rules/world.mrs").to_vec();
                 p.world_count = 26855;
             }
             if p.ai.is_empty() || p.mainland.is_empty() {
+                p.incomplete = true;
                 let b = Self::builtin();
                 p.ai = b.ai;
                 p.mainland = b.mainland;
                 p.ai_count = b.ai_count;
                 p.mainland_count = b.mainland_count;
             }
+            // Older caches persisted export line counts. Normalize in memory
+            // before using them as a rollback target or showing statistics.
+            if p.refresh_counts().is_err() { return (Self::builtin(), true); }
             (p, false)
         } else {
             (Self::builtin(), true)
         }
     }
-    pub fn count(&self,name:&str)->usize{
-        match name{"CN-IP"=>self.ip_count,"CN-Domain"=>self.domain_count,"World-Domain"=>self.world_count,"AI-CN"=>self.mainland_count,"AI-World"=>self.ai_count,_=>0}
+    fn refresh_counts(&mut self) -> R<()> {
+        self.domain_count = mrs_count(&self.domains, "CN-Domain")?;
+        self.ip_count = mrs_count(&self.ips, "CN-IP")?;
+        self.world_count = mrs_count(&self.world, "World-Domain")?;
+        self.ai_count = mrs_count(&self.ai, "AI-World")?;
+        self.mainland_count = mrs_count(&self.mainland, "AI-CN")?;
+        Ok(())
+    }
+    pub fn file(&self, name: &str) -> R<(&'static str, &[u8], usize)> {
+        Ok(match name {
+            "CN-Domain" => ("cn-domain.mrs", &self.domains, self.domain_count),
+            "CN-IP" => ("cn-ip.mrs", &self.ips, self.ip_count),
+            "World-Domain" => ("world.mrs", &self.world, self.world_count),
+            "AI-CN" => ("ai-cn.mrs", &self.mainland, self.mainland_count),
+            "AI-World" => ("ai-world.mrs", &self.ai, self.ai_count),
+            _ => return Err(format!("未知规则集：{name}")),
+        })
     }
     fn info(&self, warning: bool) -> V {
-        json!({"rev":self.rev,"ai":self.ai_count,"mainland":self.mainland_count,"date":self.date,"domains":self.domain_count,"world":self.world_count,"ips":self.ip_count,"fallback":warning,"builtin":self.rev==REV})
+        json!({"rev":self.rev,"ai":self.ai_count,"mainland":self.mainland_count,"date":self.date,"domains":self.domain_count,"world":self.world_count,"ips":self.ip_count,"incomplete":self.incomplete,"fallback":warning,"builtin":self.rev==REV})
     }
-    pub fn copy(&self, path: &Path) -> R<()> {
-        fs::write(path.join("ai-world.mrs"), &self.ai).map_err(err)?;
-        fs::write(path.join("ai-cn.mrs"), &self.mainland).map_err(err)?;
-        fs::write(path.join("world.mrs"), &self.world).map_err(err)?;
-        fs::write(path.join("cn-domain.mrs"), &self.domains).map_err(err)?;
-        fs::write(path.join("cn-ip.mrs"), &self.ips).map_err(err)
+    fn copy(&self, path: &Path, names: &[String]) -> R<()> {
+        for name in names {
+            let (file, bytes, _) = self.file(name)?;
+            fs::write(path.join(file), bytes).map_err(err)?;
+        }
+        Ok(())
     }
 }
-pub fn configure(cfg: &mut V, folder: &Path, settings: &V, mut other: V) -> R<String> {
+pub type Mounted = (String, Vec<(String, usize)>);
+pub fn configure(cfg: &mut V, folder: &Path, settings: &V, mut other: V) -> R<Mounted> {
     let normal = settings["mode"] == "rule";
     let mut providers = json!({});
-    append(&mut cfg["rules"], &mut providers, settings, normal)?;
+    append(&mut cfg["rules"], &mut providers, settings, normal, other.is_array())?;
     if other.is_array() {
-        append(&mut other, &mut providers, settings, !normal)?;
+        append(&mut other, &mut providers, settings, !normal, true)?;
         // Keep normal rules flat so /connections exposes the actual match.
         let current=cfg["rules"].take();
         let (mut domestic,global)=if normal{(current,other)}else{(other,current)};
-        cfg["sub-rules"] = json!({"NX-START":global});
-        domestic.as_array_mut().unwrap().insert(0,json!("SUB-RULE,(OR,((NETWORK,tcp),(NETWORK,udp))),NX-START"));
+        cfg["sub-rules"] = json!({"NX-START":global,"NX-LOCAL":["MATCH,DIRECT"]});
+        let rows = domestic.as_array_mut().unwrap();
+        rows.insert(0, json!("SUB-RULE,(OR,((NETWORK,udp),(NETWORK,tcp))),NX-LOCAL"));
+        rows.insert(0, json!("SUB-RULE,(OR,((NETWORK,tcp),(NETWORK,udp))),NX-START"));
         cfg["rules"]=domestic;
     }
-    // Unmatched CONNECT/SOCKS hostnames use protected DNS for the CN-IP lookup.
-    // Bind no DNS listener, leave Windows DNS settings alone.
-    let local=json!(["system","223.5.5.5","119.29.29.29"]);
-    cfg["dns"]=json!({"enable":true,"ipv6":cfg["ipv6"],"enhanced-mode":"redir-host","cache-algorithm":"arc",
-        "proxy-server-nameserver":local,"direct-nameserver":local,"direct-nameserver-follow-policy":false,
-        "nameserver":["https://1.1.1.1/dns-query#NEXUS","https://8.8.8.8/dns-query#NEXUS"],
-        "nameserver-policy":{"+.local":["system"],"+.lan":["system"]}});
-    if providers.get("CN-Domain").is_some(){cfg["dns"]["nameserver-policy"]["rule-set:CN-Domain"]=local;}
+    // Windows CONNECT/SOCKS often supplies only a hostname. Keep the CN-IP
+    // fallback independent of the selected proxy's DNS and foreign CDN view.
+    // Explicit domain/AI rules still precede the IP fallback in the route table.
+    let domestic = json!(["system", "223.5.5.5", "119.29.29.29"]);
+    let remote = json!(["https://1.1.1.1/dns-query#NEXUS", "https://8.8.8.8/dns-query#NEXUS"]);
+    let mut policy = json!({"+.local":["system"], "+.lan":["system"]});
+    if providers.get("CN-Domain").is_some() {
+        policy["rule-set:CN-Domain"] = domestic.clone();
+    }
+    let local_lookup = providers.get("World-Domain").is_some() && settings["cnLookup"] != "proxy";
+    if local_lookup {
+        policy["rule-set:World-Domain"] = remote.clone();
+        if providers.get("AI-World").is_some() {
+            policy["rule-set:AI-World"] = remote.clone();
+        }
+    }
+    // No DNS listener or system DNS change. Proxy-only lookups remain opt-in.
+    cfg["dns"] = json!({
+        "enable":true, "ipv6":cfg["ipv6"], "enhanced-mode":"redir-host", "cache-algorithm":"arc",
+        "proxy-server-nameserver":domestic, "direct-nameserver":domestic,
+        "direct-nameserver-follow-policy":false,
+        "nameserver": if local_lookup { &domestic } else { &remote },
+        "nameserver-policy": policy
+    });
     if providers.as_object().unwrap().is_empty() {
-        return Ok(String::new());
+        return Ok(Mounted::default());
     }
     let (p, _) = Pack::load();
-    p.copy(folder)?;
+    let names: Vec<_> = providers.as_object().unwrap().keys().cloned().collect();
+    p.copy(folder, &names)?;
+    let mut mounted = Vec::new();
+    for name in names {
+        let count = p.file(&name)?.2;
+        mounted.push((name, count));
+    }
     cfg["rule-providers"] = providers;
-    Ok(p.rev)
+    Ok((p.rev, mounted))
 }
-fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool) -> R<()> {
+fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool, switchable: bool) -> R<()> {
     let rules = base.as_array_mut().ok_or("分流配置错误")?;
     let last = rules.pop().ok_or("缺少兜底规则")?;
     if settings["globalAI"] == true {
@@ -244,18 +311,31 @@ fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool) -> R<()> 
         // Honor known domestic destinations first (including IPs resolved
         // by earlier rules). Avoid a blocking DoH query for known foreign sites.
         rules.push(json!("RULE-SET,CN-IP,DIRECT,no-resolve"));
-        if last == "MATCH,NEXUS" {
+        let world_only = last == "MATCH,DIRECT" && settings["worldList"] == true;
+        if last == "MATCH,NEXUS" || world_only {
             providers["World-Domain"] =
                 json!({"type":"file","behavior":"domain","format":"mrs","path":"./world.mrs"});
             rules.push(json!("RULE-SET,World-Domain,NEXUS"));
-            // CONNECT/SOCKS hostnames absent from both datasets need IP fallback.
-            rules.push(json!("RULE-SET,CN-IP,DIRECT"));
+            // The early DIRECT gate stops unlisted hosts *before* the resolving
+            // CN-IP rule. Disabling it restores mainland bypass without a reload.
+            if switchable {
+                rules.push(json!("MATCH,DIRECT"));
+                rules.push(json!("RULE-SET,CN-IP,DIRECT"));
+                rules.push(json!("MATCH,NEXUS"));
+                return Ok(());
+            }
+            if !world_only {
+                rules.push(json!("RULE-SET,CN-IP,DIRECT"));
+            }
         }
     }
     rules.push(last);
     Ok(())
 }
-fn validate(core: &Path, folder: &Path, kind: &str, file: &str) -> R<usize> {
+fn validate(core: &Path, folder: &Path, kind: &str, file: &str) -> R<()> {
+    // A failed conversion must never reuse the previous provider's text.
+    let out = folder.join("verify.txt");
+    if out.try_exists().map_err(err)? { fs::remove_file(&out).map_err(err)?; }
     let mut ch = Command::new(core)
         .args(["convert-ruleset", kind, "mrs", file, "verify.txt"])
         .current_dir(folder)
@@ -283,7 +363,6 @@ fn validate(core: &Path, folder: &Path, kind: &str, file: &str) -> R<usize> {
         }
         thread::sleep(Duration::from_millis(40))
     }
-    let out = folder.join("verify.txt");
     if fs::metadata(&out).map_err(err)?.len() > 64 * 1024 * 1024 {
         return Err("规则异常膨胀".into());
     }
@@ -296,7 +375,7 @@ fn validate(core: &Path, folder: &Path, kind: &str, file: &str) -> R<usize> {
     {
         return Err("规则数量或范围异常，保留原规则".into());
     }
-    Ok(n)
+    Ok(())
 }
 fn get(c: &reqwest::blocking::Client, url: &str, limit: u64,step:&str,out:&Progress) -> R<Vec<u8>> {
     stage(out,step,0,0);
@@ -309,14 +388,20 @@ fn get(c: &reqwest::blocking::Client, url: &str, limit: u64,step:&str,out:&Progr
     }
     download(r,limit,step,out)
 }
-pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<()>)->R<()>)->R<V>{
+pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<()>)->R<(usize,usize)>)->R<V>{
     let _lock=UPDATE.try_lock().map_err(|_|"正在更新规则")?;
     let file=dir().join("china-rules.dat");
     let (old,fallback)=Pack::load();
+    let finish = |next: &Pack, persist: &dyn Fn()->R<()>| -> R<V> {
+        let (mounted, changed) = commit(&old, next, persist)?;
+        let mut result = next.info(false);
+        result["mounted"] = json!(mounted);
+        result["changed"] = json!(changed);
+        Ok(result)
+    };
     if op=="reset"{
         let base=Pack::builtin();
-        commit(&old,&base,&||if file.exists(){fs::remove_file(&file).map_err(err)}else{Ok(())})?;
-        return Ok(base.info(false));
+        return finish(&base,&||if file.exists(){fs::remove_file(&file).map_err(err)}else{Ok(())});
     }
     if op!="update" {return Ok(old.info(fallback));}
     let c = reqwest::blocking::Client::builder()
@@ -337,9 +422,8 @@ pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<
         .as_str()
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("缺少有效规则版本")?;
-    if rev == old.rev && !fallback {
-        commit(&old,&old,&||Ok(()))?;
-        return Ok(old.info(false));
+    if rev == old.rev && !fallback && !old.incomplete {
+        return finish(&old,&||Ok(()));
     }
     let date = meta["commit"]["committer"]["date"]
         .as_str()
@@ -351,6 +435,7 @@ pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<
     let base = format!("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/{rev}/geo");
     let mut pack = Pack {
         rev: rev.into(),
+        incomplete: false,
         date: date.into(),
         domains: get(&c, &format!("{base}/geosite/cn.mrs"), 8 * 1024 * 1024,"1/5 国内域名",out)?,
         ips: get(&c, &format!("{base}/geoip/cn.mrs"), 2 * 1024 * 1024,"2/5 国内 IP",out)?,
@@ -371,17 +456,22 @@ pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<
         domain_count: 0,
         ip_count: 0,
     };
-    stage(out,"内核验证规则格式与覆盖范围",0,0);
+    stage(out,"核对 MRS 文件头和规则类型",0,0);
+    pack.refresh_counts()?;
     let (core, _) = Kind::Mihomo.resolve()?;
     let folder = dir().join(uuid::Uuid::new_v4().simple().to_string());
     fs::create_dir(&folder).map_err(err)?;
     let ok = (|| -> R<()> {
-        pack.copy(&folder)?;
-        pack.ai_count = validate(&core, &folder, "domain", "ai-world.mrs")?;
-        pack.mainland_count = validate(&core, &folder, "domain", "ai-cn.mrs")?;
-        pack.domain_count = validate(&core, &folder, "domain", "cn-domain.mrs")?;
-        pack.world_count = validate(&core, &folder, "domain", "world.mrs")?;
-        pack.ip_count = validate(&core, &folder, "ipcidr", "cn-ip.mrs")?;
+        let names = ["CN-Domain","CN-IP","World-Domain","AI-CN","AI-World"].map(String::from);
+        pack.copy(&folder, &names)?;
+        for (index, name) in names.iter().enumerate() {
+            let (file, bytes, _) = pack.file(name)?;
+            let step = format!("内核校验 {name} · {}/5", index + 1);
+            stage(out, &step, 0, 0);
+            if !fallback && !old.incomplete && bytes == old.file(name)?.1 { continue; }
+            validate(&core, &folder, if name=="CN-IP" {"ipcidr"} else {"domain"}, file)
+                .map_err(|reason|format!("{name}：{reason}"))?;
+        }
         Ok(())
     })();
     for name in [
@@ -398,6 +488,5 @@ pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<
     ok?;
     stage(out,"切换规则并回读生效条数",0,0);
     let data=protect(serde_json::to_vec(&pack).map_err(|_|"规则打包失败")?,true)?;
-    commit(&old,&pack,&||write_file(&file,&data))?;
-    Ok(pack.info(false))
+    finish(&pack,&||write_file(&file,&data))
 }

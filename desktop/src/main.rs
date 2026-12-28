@@ -113,16 +113,23 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
         return rules::action(d.as_str().unwrap_or("info"),&progress,|old,next,persist|{
             let mut session=state.lock().map_err(|_|"代理状态不可用")?;
             if let Some(e)=session.active.as_mut(){
-                if let Err(reason)=e.reload(next).and_then(|_|persist()){
-                    if e.reload(old).is_err(){return Err(format!("{reason}，热回退失败，请重新连接"));}
-                    return Err(format!("{reason}，已还原旧规则"));
+                match e.reload(next).and_then(|counts|persist().map(|_|counts)) {
+                    Ok(counts) => Ok(counts),
+                    Err(reason) => {
+                        if let Err(rollback) = e.reload(old) {
+                            return Err(format!("{reason}；回退未确认：{rollback}。请断开重连"));
+                        }
+                        Err(format!("{reason}，已回读确认原规则"))
+                    }
                 }
-            }else{persist()?;}
-            Ok(())
+            } else {
+                persist()?;
+                Ok((0,0))
+            }
         });
     }
     if op == "rulesLicense" {
-        return Ok(json!(include_str!("../../rules/LICENSE")));
+        return Ok(json!(concat!(include_str!("../../rules/LICENSE"),"\n\nruzstd\n",include_str!("../ruzstd-LICENSE.txt"))));
     }
     if op == "kernel" {
         return kernels::control(d,&progress);
@@ -161,14 +168,15 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
         drop(old);
         return Ok(V::Null);
     }
-    if op == "aiCheck" {
+    if matches!(op.as_str(), "aiCheck" | "checkRoutes") {
         let (port, generation, reader) = {
             let s = state.lock().unwrap();
             let e = s.active.as_ref().ok_or("请先开启代理")?;
             (e.port, s.generation, e.reader())
         };
         let before = reader.route_choices()?;
-        let result = ai::diagnose(port, d.as_str().unwrap_or(""))?;
+        let result = if op=="checkRoutes" { reader.check_routes()? }
+            else { ai::diagnose(port, d.as_str().unwrap_or(""))? };
         let after = reader.route_choices()?;
         let s = state.lock().unwrap();
         if before != after || s.active.is_none() || s.generation != generation {
@@ -187,13 +195,17 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
             };
             (e.reader(), s.generation)
         };
-        let mut snap = reader.snapshot(d == true)?;
+        let mut snap = if d == "idle" { reader.idle_status()? } else { reader.snapshot(d == true)? };
         let mut s = state.lock().unwrap();
         if s.generation != generation || s.active.is_none() {
             return Err("线路已切换".into());
         }
         snap["generation"] = json!(generation);
-        if let Some(plan)=&s.launch {snap["mode"]=plan["mode"].clone();}
+        if let Some(plan) = &s.launch {
+            for key in ["mode", "worldList", "unmatched", "chinaRules"] {
+                snap[key] = plan[key].clone();
+            }
+        }
         snap["error"] = json!(std::mem::take(&mut s.problem));
         return Ok(snap);
     }
@@ -275,7 +287,7 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
         "savePin" => {
             let previous = s.launch.as_ref().ok_or("代理已断开，请重新保存")?;
             let next = &d["plan"];
-            if s.active.is_none() || ["port","system","mode","selected","policy"].iter()
+            if s.active.is_none() || ["port","system","mode","selected","policy","worldList","unmatched","chinaRules"].iter()
                 .any(|k| previous[*k] != next[*k]) {
                 return Err("当前线路已变化，请重新打开节点编辑".into());
             }
@@ -317,6 +329,8 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
                 apply(e.port)?
             }
             s.keep = d["keepAlive"] == true;
+            s.failures = 0;
+            s.restarts.clear();
             s.launch = Some(d);
             s.generation += 1;
             s.active = Some(e);
@@ -324,12 +338,15 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
         }
         "stop" => stop(&mut s)?,
         "routeMode" => {
-            s.active
-                .as_ref()
-                .ok_or("代理未运行")?
-                .switch_mode(d.as_str().ok_or("模式无效")?)?;
+            let mode = d.as_str().or_else(|| d["mode"].as_str()).ok_or("模式无效")?;
+            let world = d["worldList"].as_bool();
+            s.active.as_ref().ok_or("代理未运行")?.switch_mode(mode, world)?;
             if let Some(cfg) = s.launch.as_mut() {
-                cfg["mode"] = d;
+                cfg["mode"] = json!(mode);
+                if let Some(enabled) = world {
+                    cfg["worldList"] = json!(enabled);
+                    cfg["unmatched"] = json!(if enabled { "DIRECT" } else { "NEXUS" });
+                }
             }
         }
         "select" => {
@@ -377,7 +394,11 @@ async fn rpc(app: AppHandle, state: tauri::State<'_, Shared>, op: String, data: 
 }
 fn main() {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--guard") {
+    let action = args.next();
+    if action.as_deref() == Some("--uninstall-runtime") {
+        std::process::exit(kernels::uninstall_runtime());
+    }
+    if action.as_deref() == Some("--guard") {
         if let Some(pid) = args.next().and_then(|v| v.parse().ok()) {
             guard(pid)
         }
@@ -387,6 +408,10 @@ fn main() {
     if request_admin_launch() {
         return;
     }
+    // Ordinary opens share this handle with the recovery guard. Only the
+    // uninstall cleanup opens it exclusively. Do not race that cleanup.
+    let _runtime = runtime_handle();
+    if matches!(&_runtime, Err(e) if e.raw_os_error() == Some(32)) { return; }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .manage(st.clone())

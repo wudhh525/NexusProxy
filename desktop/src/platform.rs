@@ -82,13 +82,16 @@ pub fn write_file(p: &Path, data: &[u8]) -> R<()> {
 
 // Keep one encrypted, last-known-readable snapshot. Never overwrite an unreadable
 // profile with defaults, nor rotate a corrupt file over the known good copy.
-fn profile_bytes(p:&Path)->R<serde_json::Value>{
-    let raw=protect(fs::read(p).map_err(err)?,false)?;
-    let data:serde_json::Value=serde_json::from_slice(&raw).map_err(|_|"配置格式损坏")?;
-    if !["nodes","subs","rules"].iter().all(|k|data[*k].is_array()) {
-        return Err("配置缺少必要字段".into());
-    }
+fn valid_profile(data: &serde_json::Value) -> bool {
+    ["nodes", "subs", "rules"].iter().all(|k| data[*k].is_array())
+}
+fn decode_profile(raw: &[u8]) -> R<serde_json::Value> {
+    let data = serde_json::from_slice(raw).map_err(|_| "配置格式损坏")?;
+    if !valid_profile(&data) { return Err("配置缺少必要字段".into()); }
     Ok(data)
+}
+fn profile_bytes(p: &Path) -> R<serde_json::Value> {
+    decode_profile(&protect(fs::read(p).map_err(err)?, false)?)
 }
 pub fn load_profile()->R<(serde_json::Value,bool)> {
     let path=dir().join("profile.dat");
@@ -104,19 +107,29 @@ pub fn load_profile()->R<(serde_json::Value,bool)> {
     write_file(&path,&fs::read(&backup).map_err(err)?)?;
     Ok((profile,true))
 }
-pub fn save_profile(data:&serde_json::Value)->R<()> {
-    if !["nodes","subs","rules"].iter().all(|k|data[*k].is_array()){return Err("不完整的配置，未保存".into());}
-    let path=dir().join("profile.dat");
-    let encrypted=protect(serde_json::to_vec(data).map_err(|_|"序列化设置失败")?,true)?;
-    let backup=dir().join("profile.bak");
+pub fn save_profile(data: &serde_json::Value) -> R<()> {
+    if !valid_profile(data) { return Err("不完整的配置，未保存".into()); }
+    let path = dir().join("profile.dat");
+    let backup = dir().join("profile.bak");
+    let plain = serde_json::to_vec(data).map_err(|_| "序列化设置失败")?;
     if path.try_exists().map_err(err)? {
-        let prior=fs::read(&path).map_err(err)?;
-        protect(prior.clone(),false).map_err(|_|"配置已损坏，请重启恢复备份")?;
-        write_file(&backup,&prior)?;
+        let prior = fs::read(&path).map_err(err)?;
+        let old = protect(prior.clone(), false).map_err(|_| "配置已损坏，请重启恢复备份")?;
+        // A repeated save must not evict the last distinct backup.
+        if old == plain {
+            if !backup.try_exists().map_err(err)? { write_file(&backup, &prior)?; }
+            return Ok(());
+        }
+        decode_profile(&old).map_err(|_| "现有配置不完整，已保留备份，请重启恢复")?;
+        let encrypted = protect(plain, true)?;
+        write_file(&backup, &prior)?;
+        write_file(&path, &encrypted)
     } else {
-        write_file(&backup,&encrypted)?;
+        let encrypted = protect(plain, true)?;
+        // If the primary was removed while running, keep the remaining backup.
+        if !backup.try_exists().map_err(err)? { write_file(&backup, &encrypted)?; }
+        write_file(&path, &encrypted)
     }
-    write_file(&path,&encrypted)
 }
 pub fn protect(mut data: Vec<u8>, encrypt: bool) -> R<Vec<u8>> {
     unsafe {
@@ -407,9 +420,12 @@ fn optional<T: winreg::types::FromRegValue>(k: &RegKey, key: &str) -> R<Option<T
         Err(e) => Err(err(e)),
     }
 }
+pub fn runtime_handle() -> io::Result<fs::File> {
+    fs::create_dir_all(dir())?;
+    fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir().join("proxy.lock"))
+}
 fn proxy_lock()->R<fs::File>{
-    fs::create_dir_all(dir()).map_err(err)?;
-    let f=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir().join("proxy.lock")).map_err(err)?;
+    let f=runtime_handle().map_err(err)?;
     f.lock().map_err(err)?;
     Ok(f)
 }
