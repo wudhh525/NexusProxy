@@ -1,0 +1,20 @@
+{
+  "rev": "c3dbd7350b5bb4ec507cd13aa0e1d6f0811014e4",
+  "date": "2026-12-29T04:21:00Z",
+  "sets": [
+    {"file":"geosite","path":"geosite/cn","id":"CN-Domain","key":"domains","title":"国内域名","min":1000,"count":108671,"bytes":521012},
+    {"file":"geoip","path":"geoip/cn","id":"CN-IP","key":"ips","title":"国内 IP","min":1000,"count":5404,"bytes":24702},
+    {"file":"ai-world","path":"geosite/category-ai-!cn","id":"AI-World","key":"ai","title":"境外 AI","min":50,"count":255,"bytes":2687},
+    {"file":"ai-cn","path":"geosite/category-ai-cn","id":"AI-CN","key":"mainland","title":"国内 AI","min":50,"count":140,"bytes":1339},
+    {"file":"world","path":"geosite/geolocation-!cn","id":"World-Domain","key":"world","title":"境外域名","min":1000,"count":27002,"bytes":196150},
+    {"file":"private","path":"geosite/private","id":"LAN-Domain","key":"privateDomains","title":"局域网域名","min":10,"count":132,"bytes":781},
+    {"file":"gfw","path":"geosite/gfw","id":"World-Extra","key":"extraDomains","title":"境外补充","min":300,"count":4515,"bytes":35254},
+    {"file":"telegram","path":"geoip/telegram","id":"Telegram-IP","key":"telegramIPs","title":"Telegram IP","min":3,"count":12,"bytes":145},
+    {"file":"google","path":"geoip/google","id":"Google-IP","key":"googleIPs","title":"Google IP","min":3,"count":6698,"bytes":7682},
+    {"file":"facebook","path":"geoip/facebook","id":"Meta-IP","key":"facebookIPs","title":"Meta IP","min":3,"count":125,"bytes":540},
+    {"file":"twitter","path":"geoip/twitter","id":"X-IP","key":"twitterIPs","title":"X IP","min":3,"count":20,"bytes":198},
+    {"file":"netflix","path":"geoip/netflix","id":"Netflix-IP","key":"netflixIPs","title":"Netflix IP","min":3,"count":122,"bytes":364},
+    {"file":"google-domain","path":"geosite/google","id":"Google-Domain","key":"googleDomains","title":"Google 域名","min":50,"count":983,"bytes":8212},
+    {"file":"greatfire","path":"geosite/greatfire","id":"GreatFire-Domain","key":"greatfireDomains","title":"GreatFire 域名","min":3,"count":12,"bytes":223}
+  ]
+}

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import RouteResources from "../shared/RouteResources.vue";
+import routeCatalog from "../shared/routeSets.json";
 import { ref, reactive, computed, onMounted, nextTick, watch, shallowRef, toRaw } from "vue";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import Hy2Pin from "./Hy2Pin.vue";
@@ -146,6 +148,10 @@ const p = reactive<Prefs>({
   autoLocation: true,
   chinaRules: true,
   worldList: false,
+  compactWorld: false,
+  serviceIPs: false,
+  autoRules: false,
+  rulesAt: 0,
   cnLookup: "local",
   tcpRace: false,
   aiTarget: "NEXUS",
@@ -541,6 +547,8 @@ function config(
     tolerance: p.tolerance,
     chinaRules: p.chinaRules,
     worldList: p.worldList,
+    compactWorld: p.compactWorld,
+    serviceIPs: p.serviceIPs,
     cnLookup: p.cnLookup,
     tcpRace: p.tcpRace,
     aiTarget: p.aiTarget,
@@ -666,10 +674,8 @@ async function liveRoutes() {
   await nextTick();
   document.getElementById("liveRoutes")?.scrollIntoView({ block: "start" });
 }
-const providerLabels = new Map([
-  ["CN-Domain", "国内域名"], ["CN-IP", "国内 IP"], ["World-Domain", "境外域名"],
-  ["AI-CN", "国内 AI"], ["AI-World", "境外 AI"],
-]);
+const providerLabels = new Map(routeCatalog.sets.map(s => [s.id, s.title]));
+const overseasSets = new Set(routeCatalog.sets.filter(s => !["CN-IP","CN-Domain","AI-CN","AI-World","LAN-Domain"].includes(s.id)).map(s=>s.id));
 const matchLabel = (r: Obj) => {
   if (r.rule === "Match") return "默认兜底";
   if (r.rule === "SubRules") return r.match?.startsWith("(OR,((NETWORK,udp)") ? "直连模式" : "全局模式";
@@ -682,7 +688,7 @@ const connections = computed(() => {
     if (routeScope.value === "proxy" && !names.value.has(r.via)) return false;
     if (routeScope.value === "default" && r.rule !== "Match") return false;
     if (routeScope.value === "global" && matchLabel(r) !== "全局模式") return false;
-    if (routeScope.value === "world" && !(r.rule === "RuleSet" && r.match === "World-Domain")) return false;
+    if (routeScope.value === "world" && !(r.rule === "RuleSet" && overseasSets.has(r.match))) return false;
     if (routeScope.value === "china" && !(r.rule === "RuleSet" && ["CN-Domain","CN-IP"].includes(r.match))) return false;
     return !term || [r.process, r.host, r.ip, r.port, r.network, r.rule, r.match,
       matchLabel(r), r.via, nameOf(r.via), r.via === "DIRECT" ? "直连" : ""]
@@ -1715,6 +1721,7 @@ watch(
     p.autoLocation,
     p.chinaRules,
     p.worldList,
+    p.compactWorld, p.serviceIPs, p.autoRules, p.rulesAt,
     p.cnLookup,
     p.tcpRace,
     p.aiTarget,
@@ -1848,7 +1855,9 @@ async function ruleAction(action: string) {
       : await withProgress("rulepack", action, s => packText.value = s);
     pack.value = result;
     if (action !== "info") {
+      p.rulesAt = Date.now();
       if (result.changed > 0) {
+        routeSamples.value = [];
         routeRevision++;
         diagnostics.value = [];
       }
@@ -2255,6 +2264,7 @@ const exitType = computed(() =>
 let maintaining=false,checkRetry=0,inTray=false;
 watch(()=>p.updateFeed,()=>{versions.app={};versionText.app="";checkRetry=0});
 const subRetry=new Map<string,number>();
+let rulesRetry = 0;
 async function maintenance(){
   const idle=()=>ready.value&&!inTray&&!document.hidden&&!modal.value&&!busy.value&&!testing.value&&!inspecting.value&&!updating.value&&!packing.value&&!picking.value;
   if(maintaining||!idle())return;
@@ -2271,6 +2281,10 @@ async function maintenance(){
       if(!targets.some(e=>versionError[e.kind]))p.checkedAt=Date.now();
       const newer=targets.filter(e=>versions[e.kind].available).map(e=>e.name);
       if(newer.length)notice(newer.join("、")+" 有新版，前往设置 → 内核查看");
+    }
+    if(idle() && p.autoRules && now>=rulesRetry && (now-p.rulesAt>=day || p.rulesAt>now)){
+      rulesRetry = now+3600000;
+      await ruleAction("update");
     }
     if(!p.autoSubscriptions||running.value||page.value===1)return;
     for(const sub of [...p.subs]){
@@ -3057,7 +3071,7 @@ onMounted(async () => {
             </button>
           </div>
           <small class="routeNote" v-if="routingPreset === 'world'">
-            <Info />自定义和 AI 规则优先。未收录的境外域名、直接访问的公网 IP 也会直连。如需默认代理，请选「绕过大陆」。
+            <Info />自定义和 AI 规则优先。不在启用名单内的境外域名和公网 IP 也会直连。如需默认代理，请选「绕过大陆」。
           </small>
         </div>
         <div class="card options aiRule">
@@ -3182,7 +3196,7 @@ onMounted(async () => {
         </div>
         <div class="card options rulepack">
           <div class="space">
-            <h2><Globe2 />国内直连规则</h2>
+            <h2><Globe2 />分流资源</h2>
             <div class="row">
               <button
                 class="link"
@@ -3236,6 +3250,11 @@ onMounted(async () => {
             <span>境外域名 <b>{{ pack.world.toLocaleString() }}</b></span>
           </div>
           <small role="status" v-if="packText" class="ruleResult" :class="packFailed ? 'bad' : 'blue'">{{ packText }}</small>
+          <RouteResources v-if="pack.rev"
+            v-model:compact="p.compactWorld" v-model:serviceIPs="p.serviceIPs" v-model:auto="p.autoRules"
+            :pack="pack" :counts="running ? stats.ruleCounts : undefined" :checked="p.rulesAt"
+            :active="p.chinaRules && (p.unmatched !== 'DIRECT' || p.worldList)"
+            :locked="locked || !!packing" :mode="p.mode" :running="running" />
           <div class="space ruleState">
             <small>{{
               p.mode === "all" ? "全局模式下暂停国内直连规则。"
@@ -3411,7 +3430,7 @@ onMounted(async () => {
             </div>
             <template v-if="p.chinaRules && (p.unmatched === 'NEXUS' || worldOnly)">
               <div class="tr rule muted">
-                <span>随后</span><span>境外名单</span><span>已收录的境外域名</span><span>跟随主线路</span><span>MetaCubeX</span>
+                <span>随后</span><span>境外名单</span><span>{{ p.compactWorld ? "精简域名" : "完整域名" }}{{ p.serviceIPs ? " + 服务 IP" : "" }}</span><span>跟随主线路</span><span>MetaCubeX</span>
               </div>
               <div v-if="!worldOnly" class="tr rule muted">
                 <span>复核</span><span>国内 IP</span><span>未命中域名解析为国内 IP</span><span>直接连接</span><span>MetaCubeX</span>
@@ -3739,7 +3758,7 @@ onMounted(async () => {
             验证主线路。结果仅代表此检测地址的可达性。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.5.18 · Windows x64</span
+            <span>NexusProxy 0.5.19 · Windows x64</span
             ><button
               class="link"
               @click="
@@ -4073,7 +4092,7 @@ onMounted(async () => {
             </select>
           </div>
           <div class="releaseInfo">
-            <div class="space"><b>星枢代理 · v0.5.18</b>
+            <div class="space"><b>星枢代理 · v0.5.19</b>
               <div class="row" v-if="p.updateFeed">
                 <button class="outline" :disabled="!!updating" @click="kernelAction('app','check')">检查版本</button>
                 <button v-if="versions.app.available" class="light" :disabled="!!updating" @click="kernelAction('app','update')">下载安装包</button>

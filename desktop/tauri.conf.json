@@ -1,6 +1,6 @@
 {
   "productName": "NexusProxy",
-  "version": "0.5.18",
+  "version": "0.5.19",
   "identifier": "app.nexusproxy.win",
   "build": {
     "frontendDist": "../dist"

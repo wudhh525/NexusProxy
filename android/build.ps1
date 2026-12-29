@@ -34,6 +34,7 @@ if(!(Test-Path ../node_modules/.bin/vue-tsc.cmd)){npm.cmd ci --prefix ..; if($LA
 New-Item -ItemType Directory -Force bin/assets/rules | Out-Null
 python packaging.py;if($LASTEXITCODE){exit 1}
 Copy-Item rules/* bin/assets/rules/ -Force
+Copy-Item ../shared/routeSets.json bin/assets/ -Force
 Copy-Item ui/aiSites.json bin/assets/ -Force
 Copy-Item *-LICENSE.txt bin/assets/ -Force
 & ../node_modules/.bin/vue-tsc.cmd --noEmit *> bin/types.log;if($LASTEXITCODE){gc bin/types.log -first 20;exit 1}; & ../node_modules/.bin/vite.cmd build *> bin/vite.log;$code=$LASTEXITCODE;gc bin/vite.log -tail 5; if($code){exit 1}
@@ -55,7 +56,7 @@ python bundle.py
 if($LASTEXITCODE){exit 1}
 & "$bt/zipalign.exe" -f -P 16 4 bin/unsigned.apk bin/aligned.apk
 if($LASTEXITCODE){exit 1}
-$apk='bin/NexusProxy-0.7.5-android-universal.apk'
+$apk='bin/NexusProxy-0.7.6-android-universal.apk'
 New-Item -ItemType Directory -Force signing | Out-Null
 try {
   if(!(Test-Path signing/pass.dpapi) -or !(Test-Path signing/release.p12)){throw 'Missing original release signing credentials. Refusing to create a different identity.'}
@@ -66,7 +67,7 @@ try {
     & "$bt/zipalign.exe" -f -P 16 4 "bin/unsigned-$arch.apk" bin/aligned.apk
     if($LASTEXITCODE){exit 1}
   }
-  $apk="bin/NexusProxy-0.7.5-android-$arch.apk"
+  $apk="bin/NexusProxy-0.7.6-android-$arch.apk"
   java -jar "$bt/lib/apksigner.jar" sign --ks signing/release.p12 --ks-key-alias nexus --ks-pass env:NEXUS_STOREPASS --v4-signing-enabled false --out $apk bin/aligned.apk
   if($LASTEXITCODE){exit 1}
 java -jar "$bt/lib/apksigner.jar" verify --verbose --print-certs $apk

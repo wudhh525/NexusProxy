@@ -11,7 +11,48 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const REV: &str = "72a5474a02fc0877e3471fb9fe37c6c9ddc012cd";
+#[derive(Deserialize)]
+struct Catalog { rev: String, date: String, sets: Vec<Resource> }
+#[derive(Deserialize)]
+struct Resource {
+    id: String, file: String, path: String, key: String, title: String, min: usize, count: usize,
+}
+static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../shared/routeSets.json")).expect("bundled routing catalog")
+});
+impl Resource {
+    fn ip(&self) -> bool { self.path.starts_with("geoip/") }
+    fn kind(&self) -> &'static str { if self.ip() { "ipcidr" } else { "domain" } }
+    fn filename(&self) -> String { format!("{}.mrs", self.file) }
+    fn builtin(&self) -> &'static [u8] {
+        match self.file.as_str() {
+            "geosite" => include_bytes!("../../rules/geosite.mrs"),
+            "geoip" => include_bytes!("../../rules/geoip.mrs"),
+            "ai-world" => include_bytes!("../../rules/ai-world.mrs"),
+            "ai-cn" => include_bytes!("../../rules/ai-cn.mrs"),
+            "world" => include_bytes!("../../rules/world.mrs"),
+            "private" => include_bytes!("../../rules/private.mrs"),
+            "gfw" => include_bytes!("../../rules/gfw.mrs"),
+            "telegram" => include_bytes!("../../rules/telegram.mrs"),
+            "google" => include_bytes!("../../rules/google.mrs"),
+            "facebook" => include_bytes!("../../rules/facebook.mrs"),
+            "twitter" => include_bytes!("../../rules/twitter.mrs"),
+            "netflix" => include_bytes!("../../rules/netflix.mrs"),
+            "google-domain" => include_bytes!("../../rules/google-domain.mrs"),
+            "greatfire" => include_bytes!("../../rules/greatfire.mrs"),
+            _ => unreachable!("unknown bundled rule file"),
+        }
+    }
+}
+pub fn filenames() -> impl Iterator<Item=String> { CATALOG.sets.iter().map(Resource::filename) }
+fn resource(name: &str) -> R<&'static Resource> {
+    CATALOG.sets.iter().find(|s| s.id == name).ok_or_else(|| format!("未知规则集：{name}"))
+}
+fn mount(providers: &mut V, id: &str) -> R<()> {
+    let s=resource(id)?;
+    providers[id]=json!({"type":"file","behavior":s.kind(),"format":"mrs","path":format!("./{}",s.filename())});
+    Ok(())
+}
 static UPDATE: Mutex<()> = Mutex::new(());
 // Mihomo reports the big-endian entry count from the MRS v1 header.
 // Dumping a domain trie to text can yield fewer lines than that count.
@@ -20,11 +61,11 @@ fn mrs_count(bytes: &[u8], name: &str) -> R<usize> {
     let mut stream = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(bytes, 32 << 20)
         .map_err(|_| format!("{name} 压缩格式无效"))?;
     stream.read_exact(&mut header).map_err(|_| format!("{name} 规则头不完整"))?;
-    if &header[..4] != b"MRS\x01" || header[4] != u8::from(name == "CN-IP") {
+    if &header[..4] != b"MRS\x01" || header[4] != u8::from(resource(name)?.ip()) {
         return Err(format!("{name} 规则类型或版本不匹配"));
     }
     let n = u64::from_be_bytes(header[5..13].try_into().unwrap());
-    let min = if name.starts_with("AI-") { 50 } else { 1000 };
+    let min = resource(name)?.min as u64;
     if !(min..=8_000_000).contains(&n) {
         return Err(format!("{name} 声明条数异常：{n}"));
     }
@@ -42,88 +83,75 @@ pub struct Pack {
     #[serde(default)]
     world: Vec<u8>,
     #[serde(default)]
-    world_count: usize,
-    domain_count: usize,
-    ip_count: usize,
-    #[serde(default)]
     ai: Vec<u8>,
     #[serde(default)]
     mainland: Vec<u8>,
     #[serde(default)]
-    ai_count: usize,
-    #[serde(default)]
-    mainland_count: usize,
+    extra: std::collections::BTreeMap<String, Vec<u8>>,
+    #[serde(skip)]
+    counts: std::collections::BTreeMap<String, usize>,
 }
 impl Pack {
-    fn builtin() -> Self {
-        Self {
-            rev: REV.into(),
-            incomplete: false,
-            date: "2026-12-22T03:27:53Z".into(),
-            domains: include_bytes!("../../rules/geosite.mrs").to_vec(),
-            ips: include_bytes!("../../rules/geoip.mrs").to_vec(),
-            world: include_bytes!("../../rules/world.mrs").to_vec(),
-            world_count: 26855,
-            domain_count: 110177,
-            ip_count: 5427,
-            ai: include_bytes!("../../rules/ai-world.mrs").to_vec(),
-            mainland: include_bytes!("../../rules/ai-cn.mrs").to_vec(),
-            ai_count: 250,
-            mainland_count: 140,
+    // Retain the legacy data keys so existing encrypted caches are readable.
+    fn slot(&mut self, id: &str) -> &mut Vec<u8> {
+        match id {
+            "CN-Domain" => &mut self.domains, "CN-IP" => &mut self.ips,
+            "World-Domain" => &mut self.world, "AI-World" => &mut self.ai, "AI-CN" => &mut self.mainland,
+            _ => self.extra.entry(id.to_owned()).or_default(),
         }
+    }
+    fn builtin() -> Self {
+        let mut p = Self { rev: CATALOG.rev.clone(), date: CATALOG.date.clone(),
+            incomplete: false, domains: vec![], ips: vec![], world: vec![], ai: vec![], mainland: vec![],
+            extra: Default::default(), counts: Default::default() };
+        for s in &CATALOG.sets {
+            *p.slot(&s.id) = s.builtin().to_vec();
+            p.counts.insert(s.id.clone(), s.count);
+        }
+        p
     }
     fn load() -> (Self, bool) {
         let file = dir().join("china-rules.dat");
-        if !file.exists() {
-            return (Self::builtin(), false);
-        }
-        let data = fs::read(file)
-            .ok()
-            .and_then(|b| protect(b, false).ok())
+        if !file.exists() { return (Self::builtin(), false); }
+        let data = fs::read(file).ok().and_then(|b| protect(b, false).ok())
             .and_then(|data| serde_json::from_slice::<Self>(&data).ok());
         if let Some(mut p) = data {
-            if p.world.is_empty() {
-                // Upgrade a four-file cache without replacing its newer CN lists.
-                p.incomplete = true;
-                p.world = include_bytes!("../../rules/world.mrs").to_vec();
-                p.world_count = 26855;
+            for s in &CATALOG.sets {
+                if p.slot(&s.id).is_empty() {
+                    *p.slot(&s.id) = s.builtin().to_vec();
+                    p.incomplete = true;
+                }
             }
-            if p.ai.is_empty() || p.mainland.is_empty() {
-                p.incomplete = true;
-                let b = Self::builtin();
-                p.ai = b.ai;
-                p.mainland = b.mainland;
-                p.ai_count = b.ai_count;
-                p.mainland_count = b.mainland_count;
-            }
-            // Older caches persisted export line counts. Normalize in memory
-            // before using them as a rollback target or showing statistics.
-            if p.refresh_counts().is_err() { return (Self::builtin(), true); }
-            (p, false)
-        } else {
-            (Self::builtin(), true)
+            if p.refresh_counts().is_ok() { return (p, false); }
         }
+        (Self::builtin(), true)
     }
     fn refresh_counts(&mut self) -> R<()> {
-        self.domain_count = mrs_count(&self.domains, "CN-Domain")?;
-        self.ip_count = mrs_count(&self.ips, "CN-IP")?;
-        self.world_count = mrs_count(&self.world, "World-Domain")?;
-        self.ai_count = mrs_count(&self.ai, "AI-World")?;
-        self.mainland_count = mrs_count(&self.mainland, "AI-CN")?;
+        for s in &CATALOG.sets {
+            let n = mrs_count(self.slot(&s.id), &s.id)?;
+            self.counts.insert(s.id.clone(), n);
+        }
         Ok(())
     }
-    pub fn file(&self, name: &str) -> R<(&'static str, &[u8], usize)> {
-        Ok(match name {
-            "CN-Domain" => ("cn-domain.mrs", &self.domains, self.domain_count),
-            "CN-IP" => ("cn-ip.mrs", &self.ips, self.ip_count),
-            "World-Domain" => ("world.mrs", &self.world, self.world_count),
-            "AI-CN" => ("ai-cn.mrs", &self.mainland, self.mainland_count),
-            "AI-World" => ("ai-world.mrs", &self.ai, self.ai_count),
-            _ => return Err(format!("未知规则集：{name}")),
-        })
+    pub fn file(&self, name: &str) -> R<(String, &[u8], usize)> {
+        let s = resource(name)?;
+        let bytes = match name {
+            "CN-Domain" => &self.domains, "CN-IP" => &self.ips, "World-Domain" => &self.world,
+            "AI-CN" => &self.mainland, "AI-World" => &self.ai,
+            _ => self.extra.get(name).ok_or("缺少扩展规则")?,
+        };
+        Ok((s.filename(), bytes, self.counts[name]))
     }
     fn info(&self, warning: bool) -> V {
-        json!({"rev":self.rev,"ai":self.ai_count,"mainland":self.mainland_count,"date":self.date,"domains":self.domain_count,"world":self.world_count,"ips":self.ip_count,"incomplete":self.incomplete,"fallback":warning,"builtin":self.rev==REV})
+        let mut out=json!({"rev":self.rev,"date":self.date,"incomplete":self.incomplete,
+            "fallback":warning,"builtin":self.rev==CATALOG.rev && !self.incomplete});
+        for s in &CATALOG.sets {
+            out[&s.key]=json!(self.counts[&s.id]);
+            if let Ok((_, data, _)) = self.file(&s.id) {
+                out["sizes"][&s.id] = json!(data.len());
+            }
+        }
+        out
     }
     fn copy(&self, path: &Path, names: &[String]) -> R<()> {
         for name in names {
@@ -158,11 +186,12 @@ pub fn configure(cfg: &mut V, folder: &Path, settings: &V, mut other: V) -> R<Mo
     if providers.get("CN-Domain").is_some() {
         policy["rule-set:CN-Domain"] = domestic.clone();
     }
-    let local_lookup = providers.get("World-Domain").is_some() && settings["cnLookup"] != "proxy";
+    policy["rule-set:LAN-Domain"] = json!(["system"]);
+    let local_lookup = (providers.get("World-Domain").is_some() || providers.get("World-Extra").is_some())
+        && settings["cnLookup"] != "proxy";
     if local_lookup {
-        policy["rule-set:World-Domain"] = remote.clone();
-        if providers.get("AI-World").is_some() {
-            policy["rule-set:AI-World"] = remote.clone();
+        for id in ["World-Domain","World-Extra","GreatFire-Domain","Google-Domain","AI-World"] {
+            if providers.get(id).is_some() { policy[format!("rule-set:{id}")] = remote.clone(); }
         }
     }
     // No DNS listener or system DNS change. Proxy-only lookups remain opt-in.
@@ -190,6 +219,9 @@ pub fn configure(cfg: &mut V, folder: &Path, settings: &V, mut other: V) -> R<Mo
 fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool, switchable: bool) -> R<()> {
     let rules = base.as_array_mut().ok_or("分流配置错误")?;
     let last = rules.pop().ok_or("缺少兜底规则")?;
+    mount(providers, "LAN-Domain")?;
+    let pos = rules.iter().position(|r| r == "DOMAIN-SUFFIX,lan,DIRECT").ok_or("局域网规则未就绪")?;
+    rules.insert(pos + 1, json!("RULE-SET,LAN-Domain,DIRECT"));
     if settings["globalAI"] == true {
         let dest = if settings["aiBackup"].as_str().is_some_and(|s| !s.is_empty()) {
             "AI-FAILOVER"
@@ -200,8 +232,7 @@ fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool, switchabl
                 .unwrap_or("NEXUS")
         };
         if normal {
-            providers["AI-CN"] =
-                json!({"type":"file","behavior":"domain","format":"mrs","path":"./ai-cn.mrs"});
+            mount(providers, "AI-CN")?;
             // Explicitly exclude mainland providers whose international sites occur in both lists.
             for name in [
                 "deepseek.com",
@@ -235,8 +266,7 @@ fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool, switchabl
             }
             rules.push(json!("RULE-SET,AI-CN,DIRECT"));
         }
-        providers["AI-World"] =
-            json!({"type":"file","behavior":"domain","format":"mrs","path":"./ai-world.mrs"});
+        mount(providers, "AI-World")?;
         rules.push(json!(format!("RULE-SET,AI-World,{dest}")));
         for name in [
             "openai.azure.com",
@@ -303,19 +333,27 @@ fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool, switchabl
         }
     }
     if normal && settings["chinaRules"] == true {
-        providers["CN-Domain"] =
-            json!({"type":"file","behavior":"domain","format":"mrs","path":"./cn-domain.mrs"});
-        providers["CN-IP"] =
-            json!({"type":"file","behavior":"ipcidr","format":"mrs","path":"./cn-ip.mrs"});
+        mount(providers, "CN-Domain")?;
+        mount(providers, "CN-IP")?;
         rules.push(json!("RULE-SET,CN-Domain,DIRECT"));
         // Honor known domestic destinations first (including IPs resolved
         // by earlier rules). Avoid a blocking DoH query for known foreign sites.
         rules.push(json!("RULE-SET,CN-IP,DIRECT,no-resolve"));
         let world_only = last == "MATCH,DIRECT" && settings["worldList"] == true;
         if last == "MATCH,NEXUS" || world_only {
-            providers["World-Domain"] =
-                json!({"type":"file","behavior":"domain","format":"mrs","path":"./world.mrs"});
-            rules.push(json!("RULE-SET,World-Domain,NEXUS"));
+            // Never trigger DNS just to classify a service IP. Domestic matches win.
+            if settings["serviceIPs"] == true {
+                for id in ["Telegram-IP","Google-IP","Meta-IP","X-IP","Netflix-IP"] {
+                    mount(providers, id)?;
+                    rules.push(json!(format!("RULE-SET,{id},NEXUS,no-resolve")));
+                }
+            }
+            let compact = ["Google-Domain", "GreatFire-Domain", "World-Extra"];
+            let ids: &[&str] = if settings["compactWorld"] == true { &compact } else { &["World-Domain"] };
+            for id in ids {
+                mount(providers, id)?;
+                rules.push(json!(format!("RULE-SET,{id},NEXUS")));
+            }
             // The early DIRECT gate stops unlisted hosts *before* the resolving
             // CN-IP rule. Disabling it restores mainland bypass without a reload.
             if switchable {
@@ -332,7 +370,8 @@ fn append(base: &mut V, providers: &mut V, settings: &V, normal: bool, switchabl
     rules.push(last);
     Ok(())
 }
-fn validate(core: &Path, folder: &Path, kind: &str, file: &str) -> R<()> {
+fn validate(core: &Path, folder: &Path, set: &Resource, file: &str) -> R<()> {
+    let kind = set.kind();
     // A failed conversion must never reuse the previous provider's text.
     let out = folder.join("verify.txt");
     if out.try_exists().map_err(err)? { fs::remove_file(&out).map_err(err)?; }
@@ -368,7 +407,7 @@ fn validate(core: &Path, folder: &Path, kind: &str, file: &str) -> R<()> {
     }
     let data = fs::read_to_string(out).map_err(err)?;
     let n = data.lines().count();
-    if n < (if file.starts_with("ai-") { 50 } else { 1000 })
+    if n < set.min
         || data
             .lines()
             .any(|v| matches!(v, "+" | "+." | "*" | "0.0.0.0/0" | "::/0"))
@@ -433,55 +472,32 @@ pub fn action(op:&str,out:&Progress,commit:impl FnOnce(&Pack,&Pack,&dyn Fn()->R<
         return Err("远程版本早于本地，已保留现有规则".into());
     }
     let base = format!("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/{rev}/geo");
-    let mut pack = Pack {
-        rev: rev.into(),
-        incomplete: false,
-        date: date.into(),
-        domains: get(&c, &format!("{base}/geosite/cn.mrs"), 8 * 1024 * 1024,"1/5 国内域名",out)?,
-        ips: get(&c, &format!("{base}/geoip/cn.mrs"), 2 * 1024 * 1024,"2/5 国内 IP",out)?,
-        ai: get(
-            &c,
-            &format!("{base}/geosite/category-ai-!cn.mrs"),
-            2 * 1024 * 1024,"3/5 国际 AI",out,
-        )?,
-        mainland: get(
-            &c,
-            &format!("{base}/geosite/category-ai-cn.mrs"),
-            2 * 1024 * 1024,"4/5 国内 AI",out,
-        )?,
-        world: get(&c, &format!("{base}/geosite/geolocation-!cn.mrs"), 8 * 1024 * 1024,"5/5 境外域名",out)?,
-        world_count: 0,
-        ai_count: 0,
-        mainland_count: 0,
-        domain_count: 0,
-        ip_count: 0,
-    };
+    let mut pack = Pack::builtin();
+    pack.rev = rev.into();
+    pack.date = date.into();
+    for (i, s) in CATALOG.sets.iter().enumerate() {
+        let step = format!("{}/{} {}", i+1, CATALOG.sets.len(), s.title);
+        *pack.slot(&s.id) = get(&c,&format!("{base}/{}.mrs",s.path),8<<20,&step,out)?;
+    }
     stage(out,"核对 MRS 文件头和规则类型",0,0);
     pack.refresh_counts()?;
     let (core, _) = Kind::Mihomo.resolve()?;
     let folder = dir().join(uuid::Uuid::new_v4().simple().to_string());
     fs::create_dir(&folder).map_err(err)?;
     let ok = (|| -> R<()> {
-        let names = ["CN-Domain","CN-IP","World-Domain","AI-CN","AI-World"].map(String::from);
+        let names: Vec<_> = CATALOG.sets.iter().map(|s|s.id.clone()).collect();
         pack.copy(&folder, &names)?;
         for (index, name) in names.iter().enumerate() {
             let (file, bytes, _) = pack.file(name)?;
-            let step = format!("内核校验 {name} · {}/5", index + 1);
+            let step = format!("内核校验 {name} · {}/{}", index + 1, names.len());
             stage(out, &step, 0, 0);
             if !fallback && !old.incomplete && bytes == old.file(name)?.1 { continue; }
-            validate(&core, &folder, if name=="CN-IP" {"ipcidr"} else {"domain"}, file)
+            validate(&core, &folder, resource(name)?, &file)
                 .map_err(|reason|format!("{name}：{reason}"))?;
         }
         Ok(())
     })();
-    for name in [
-        "verify.txt",
-        "world.mrs",
-        "ai-world.mrs",
-        "ai-cn.mrs",
-        "cn-domain.mrs",
-        "cn-ip.mrs",
-    ] {
+    for name in filenames().chain(std::iter::once("verify.txt".to_string())) {
         let _ = fs::remove_file(folder.join(name));
     }
     let _ = fs::remove_dir(&folder);

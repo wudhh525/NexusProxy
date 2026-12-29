@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import RouteResources from "../../shared/RouteResources.vue";
+import routeCatalog from "../../shared/routeSets.json";
 import { ref, reactive, computed, nextTick, onMounted, watch, shallowRef } from "vue";
 import AppPicker from "./AppPicker.vue";
 import { Channel, invoke } from "./bridge";
@@ -138,6 +140,8 @@ const p = reactive<Prefs>({
   autoLocation: true,
   chinaRules: true,
   worldList: false,
+  compactWorld: false,
+  serviceIPs: false,
   tcpRace: false,
   cnLookup: "local",
   aiTarget: "NEXUS",
@@ -332,7 +336,7 @@ const abi=ref("Android"), hasXray=ref(false), selfTesting=ref(false), health=ref
 async function selfTest(){
   if(selfTesting.value)return
   selfTesting.value=true;health.value=[]
-  try{health.value=await api("selfTest")}catch(e){health.value=[String(e)]}
+  try{health.value=await api("selfTest",{compactWorld:p.compactWorld})}catch(e){health.value=[String(e)]}
   finally{selfTesting.value=false}
 }
 const engines = computed(()=>[
@@ -667,6 +671,8 @@ function config(
     tolerance: p.tolerance,
     chinaRules: p.chinaRules,
     worldList: p.worldList,
+    compactWorld: p.compactWorld,
+    serviceIPs: p.serviceIPs,
     tcpRace: p.tcpRace,
     cnLookup:p.cnLookup,
     aiTarget: p.aiTarget,
@@ -1698,6 +1704,7 @@ watch(
     p.autoLocation,
     p.chinaRules,
     p.worldList,
+    p.compactWorld, p.serviceIPs,
     p.tcpRace,
     p.cnLookup,
     p.aiTarget,
@@ -1820,6 +1827,8 @@ function routeLabel(rule:string){
   if(rule==="RuleSet CN-IP")return "国内 IP 网段 · CN-IP";
   if(rule==="RuleSet CN-Domain")return "国内域名 · CN-Domain";
   if(rule==="RuleSet World-Domain")return "境外域名 · World-Domain";
+  const resource=routeCatalog.sets.find(s=>"RuleSet "+s.id===rule);
+  if(resource)return resource.title+" · "+resource.id;
   if(rule?.startsWith("SubRules "))return p.mode==="all"?"全局模式":"直连模式";
   return rule?.trim()==="Match"?"未匹配 · 默认出口":rule;
 }
@@ -1847,7 +1856,7 @@ async function ruleAction(action: string) {
     sink.onmessage=v=>ruleProgress.value=progressLabel(v);
     pack.value = await api("rulepack",action,sink);
     if(action!=="info"){
-      p.rulesAt=action==="update"?Date.now():0;
+      p.rulesAt=Date.now();
       if(pack.value.changed){
         routeRevision++;routeResults.value=[];diagnostics.value=[];
         if(running.value)recheck();
@@ -2764,7 +2773,7 @@ onMounted(async () => {
         </div>
         <div class="card options rulepack">
           <div class="space">
-            <h2><Globe2 />国内直连规则</h2>
+            <h2><Globe2 />分流资源</h2>
             <div class="row">
               <button
                 class="link"
@@ -2797,7 +2806,7 @@ onMounted(async () => {
                 {{ pack.domains.toLocaleString() }} 条国内域名 ·
                 {{ pack.ips.toLocaleString() }} 条 IP 网段 ·
                 {{ pack.world.toLocaleString() }} 条境外域名</small>
-              <small v-if="pack.incomplete">境外域名暂用内置库，一键更新可补齐。</small>
+              <small v-if="pack.incomplete">部分资源暂用内置库，一键更新可补齐。</small>
               <small v-if="pack.fallback" class="bad"
                 >缓存不可用，已回退到内置规则。</small>
               <small class="blue" v-if="running&&stats.rulesRevision&&stats.rulesRevision!==pack.rev">已保存新规则，断开重连后生效</small
@@ -2815,6 +2824,11 @@ onMounted(async () => {
               <i />
             </button>
           </div>
+          <RouteResources v-if="pack.rev"
+            v-model:compact="p.compactWorld" v-model:serviceIPs="p.serviceIPs" v-model:auto="p.autoRules"
+            :pack="pack" :counts="running ? stats.ruleCounts : undefined" :checked="p.rulesAt"
+            :active="p.chinaRules && (p.unmatched !== 'DIRECT' || p.worldList)"
+            :locked="locked || !!packing" :mode="p.mode" :running="running" />
           <small
             >{{
               p.mode === "all"
@@ -2824,7 +2838,7 @@ onMounted(async () => {
                   : running &&
                       stats.rulesRevision &&
                       stats.rulesRevision !== pack.rev
-                    ? "规则已更换，断开再连接后生效。"
+                    ? "规则版本未同步，请重新更新或断开重连。"
                     : worldOnly?"境外名单：命中境外库走主线路，未知域名和未识别的公网 IP 直连。"
                     : p.unmatched==="DIRECT"?"未匹配流量直连，不启用境外域名库。"
                     : "国内域名、已知国内 IP 直连，已知境外域名走主线路；其余域名解析后按国内 IP 库复核。"
@@ -2970,7 +2984,7 @@ onMounted(async () => {
             </div>
             <template v-if="p.chinaRules&&(p.unmatched!=='DIRECT'||worldOnly)">
               <div class="tr rule muted">
-                <span>随后</span><span>境外规则</span><span>已知境外域名</span><span>跟随主线路</span><span>MetaCubeX</span>
+                <span>随后</span><span>境外名单</span><span>{{ p.compactWorld ? "精简域名" : "完整域名" }}{{ p.serviceIPs ? " + 服务 IP" : "" }}</span><span>跟随主线路</span><span>MetaCubeX</span>
               </div>
               <div v-if="!worldOnly" class="tr rule muted">
                 <span>复核</span><span>国内 IP</span><span>其余域名解析结果</span><span>直接连接</span><span>命中时</span>
@@ -3043,7 +3057,7 @@ onMounted(async () => {
             </div>
           </div>
           <small v-if="running">{{p.mode==="direct"?"直连 · 所有目标":p.mode==="all"?"全局 · 仅局域网和本地直连":worldOnly?"规则 · 境外名单":p.chinaRules?"规则 · 国内直连已开启":"规则 · 未启用国内直连"}} · 未匹配{{p.mode==="direct"?"直连":p.mode==="all"?"走代理":nameOf(p.unmatched)}}</small>
-          <small v-if="stats.ruleCounts">内核已加载：{{Object.entries(stats.ruleCounts).map(([k,n])=>k+" "+n).join(" / ")||"未引用规则集"}}</small>
+          <small v-if="stats.ruleCounts">内核已加载 {{ Object.keys(stats.ruleCounts).length }} 个资源，详见「分流 → 资源详情」。</small>
           <div v-for="r in routeResults" class="resultLine">
             <div class="space"><b>{{r.host}}</b><b :class="{good:r.exit==='DIRECT',blue:r.exit==='PROXY'}">{{r.exit||"未获取出口"}}</b></div>
             <small>{{routeLabel(r.rule)}} {{r.http?" · HTTP "+r.http:""}}</small>
@@ -3053,7 +3067,7 @@ onMounted(async () => {
             <small class="bad" v-if="r.error">{{r.error}}</small>
           </div>
           <small v-if="routeDouyin">通过当前线路请求抖音服务和图片域名，并下载一张公开小图标，不读取账号。403 / 404 只表示服务器有响应，不代表评论或头像加载成功。若仍白图，断开后可在「分流」试用「国内真实 IP」。</small>
-          <small v-else>通过当前 SOCKS 入口访问百度、QQ、223.5.5.5 和 Cloudflare，不携带账号。IP 测试只看出口，HTTP 404 也表示已收到响应。虚拟 DNS 只计本地应答，不含上游解析。下方实时连接按内核实际命中显示。</small>
+          <small v-else>通过当前 SOCKS 入口访问百度、QQ、223.5.5.5、Cloudflare、Gstatic 和 example.org，不携带账号。IP 测试只看出口，HTTP 404 也表示已收到响应。虚拟 DNS 只计本地应答，不含上游解析。下方实时连接按内核实际命中显示。</small>
         </div>
         <div class="card options aiPanel">
           <div class="space">
@@ -3249,7 +3263,7 @@ onMounted(async () => {
             连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.5 · Android {{abi}}</span
+            <span>NexusProxy 0.7.6 · Android {{abi}}</span
             ><button
               class="link"
               @click="
@@ -3634,7 +3648,7 @@ onMounted(async () => {
           <div class="setting"><div>自动更新代理内核<small>前台空闲时检查并预下载可用内核，可能使用移动数据。安装需系统确认，回滚的版本不自动重装。</small></div>
             <button class="toggle" role="switch" :aria-checked="p.autoCore" :class="{checked:p.autoCore}" @click="p.autoCore=!p.autoCore"><i/></button>
           </div>
-          <div class="setting"><div>自动更新国内直连规则<small>前台空闲时每天检查，验证通过后热加载，失败保留旧规则。</small></div>
+          <div class="setting"><div>自动更新分流资源<small>前台空闲时每天检查，验证通过后热加载，失败保留旧规则。</small></div>
             <button class="toggle" role="switch" aria-label="自动更新规则" :aria-checked="p.autoRules" :class="{checked:p.autoRules}" @click="p.autoRules=!p.autoRules"><i/></button></div>
           <div class="setting"><div>自动更新订阅<small>前台空闲且代理断开时，每天按顺序更新，不打断连接。</small></div>
             <button class="toggle" role="switch" aria-label="自动更新订阅" :aria-checked="p.autoSubs" :class="{checked:p.autoSubs}" @click="p.autoSubs=!p.autoSubs"><i/></button></div>

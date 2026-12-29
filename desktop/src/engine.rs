@@ -549,12 +549,7 @@ impl Drop for RunFolder {
             "cache.db",
             "cache.db-shm",
             "cache.db-wal",
-            "cn-ip.mrs",
-            "cn-domain.mrs",
-            "world.mrs",
-            "ai-world.mrs",
-            "ai-cn.mrs",
-        ] {
+        ].into_iter().map(String::from).chain(crate::rules::filenames()) {
             let _ = fs::remove_file(self.0.join(n));
         }
         let _ = fs::remove_dir(&self.0);
@@ -648,7 +643,7 @@ impl Engine {
             return Err("无法加载直连模式，请检查自定义规则和目标节点".into());
         }
         let world_gate = cfg["rules"].as_array().and_then(|rows| {
-            rows.windows(3).position(|w| w[0] == "RULE-SET,World-Domain,NEXUS"
+            rows.windows(3).position(|w| (w[0] == "RULE-SET,World-Domain,NEXUS" || w[0] == "RULE-SET,World-Extra,NEXUS")
                 && w[1] == "MATCH,DIRECT" && w[2] == "RULE-SET,CN-IP,DIRECT").map(|i| i + 1)
         });
         let mut child = Command::new(exe)
@@ -834,8 +829,13 @@ impl Engine {
             thread::sleep(Duration::from_millis(80));
         }
         if !changed.is_empty() { self.api.flush_dns(); }
+        let changed_count = changed.len();
+        for (name,count) in &mut self.providers { *count = pack.file(name)?.2; }
         self.rule_rev=pack.rev.clone();
-        Ok((self.providers.len(), changed.len()))
+        Ok((self.providers.len(), changed_count))
+    }
+    pub fn rule_counts(&self) -> V {
+        self.providers.iter().map(|(name,n)| (name.clone(),json!(n))).collect()
     }
     pub fn switch_mode(&self, mode: &str, world: Option<bool>) -> R<()> {
         self.apply_mode(mode, world, self.api.get("/rules")?)
@@ -861,7 +861,7 @@ impl Engine {
             read_gate(0, "SubRules", "NX-START")?;
             read_gate(1, "SubRules", "NX-LOCAL")?;
             if let Some(i) = self.world_gate {
-                if rows["rules"][i-1]["payload"] != "World-Domain" {
+                if !matches!(rows["rules"][i-1]["payload"].as_str(), Some("World-Domain" | "World-Extra")) {
                     return Err("内核未确认境外名单位置，请断开后重连".into());
                 }
                 read_gate(i, "Match", "DIRECT")?;

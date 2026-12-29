@@ -1,6 +1,7 @@
 import type {Obj} from "./nodes"
 import dest from "./destinations.json"
 import sites from "./aiSites.json"
+import catalog from "../../shared/routeSets.json"
 function secure(n:Obj){
  const r=n["reality-opts"],fingerprint=n["client-fingerprint"]
  if(r)return {security:"reality",realitySettings:{serverName:n.servername,fingerprint:fingerprint||"chrome",password:r["public-key"],shortId:r["short-id"]||"",spiderX:n["spider-x"],mldsa65Verify:n["mldsa65-verify"]}}
@@ -38,12 +39,12 @@ function outbound(n:Obj,ipv6:boolean){
  }else if(network!=='raw')throw Error("Xray 不支持此传输")
  return {tag:n.name,protocol:"vless",settings:{address:n.server,port:n.port,id:n.uuid,encryption:n.encryption||"none",flow:n.flow||""},streamSettings:st}
 }
-export function diagnosticPlan(){
+export function diagnosticPlan(compactWorld=false){
  const selected="n-selftest"
  return plan({
    nodes:[{name:selected,type:"socks5",server:"127.0.0.1",port:9}],
    selected,policy:"select",mode:"rule",system:true,ipv6:true,chinaRules:true,
-   globalAI:true,aiTarget:"NEXUS",rules:[],unmatched:"NEXUS",
+   globalAI:true,aiTarget:"NEXUS",rules:[],unmatched:"NEXUS",compactWorld,serviceIPs:true,cnLookup:"real",
  },false)
 }
 export function plan(d:Obj,probe:boolean){
@@ -74,7 +75,11 @@ export function plan(d:Obj,probe:boolean){
  if(group.type!=='select')Object.assign(group,{url,interval:d.interval,tolerance:d.tolerance,timeout:8000,lazy:true,'expected-status':'204'})
  const groups=[group],providers:Obj={}
  const coreDns = !probe && d.system === true && d.dnsMode !== "mapped"
- function provider(name:string,path:string){providers[name]={type:'file',behavior:name==='CN-IP'?'ipcidr':'domain',format:'mrs',path:'./'+path+'.mrs'}}
+ function provider(name:string){
+   const s=catalog.sets.find(s=>s.id===name)
+   if(!s)throw Error("缺少分流资源："+name)
+   providers[name]={type:'file',behavior:s.path.startsWith("geoip/")?'ipcidr':'domain',format:'mrs',path:'./'+s.file+'.mrs'}
+ }
  const ai=d.aiBackup?'AI-FAILOVER':d.aiTarget||'NEXUS'
  if(!probe&&d.aiBackup){
   if(!ids.includes(d.aiTarget)||!ids.includes(d.aiBackup)||!sites.some(s=>s[1]===d.aiHealth))throw Error('请重新选择 AI 主备线路')
@@ -87,7 +92,8 @@ export function plan(d:Obj,probe:boolean){
    {
     for(const ip of ['10.0.0.0/8','192.168.0.0/16','172.16.0.0/12','169.254.0.0/16','100.64.0.0/10','224.0.0.0/4','255.255.255.255/32','fc00::/7','fe80::/10','ff00::/8'])list.push((ip.includes(':')?'IP-CIDR6,':'IP-CIDR,')+ip+',DIRECT,no-resolve')
     list.push('DOMAIN-SUFFIX,local,DIRECT')
-    list.push('DOMAIN-SUFFIX,localhost,DIRECT','DOMAIN-SUFFIX,lan,DIRECT')
+    provider('LAN-Domain')
+    list.push('DOMAIN-SUFFIX,localhost,DIRECT','DOMAIN-SUFFIX,lan,DIRECT','RULE-SET,LAN-Domain,DIRECT')
    }
    if(normal){
     for(const r of d.rules){
@@ -99,19 +105,23 @@ export function plan(d:Obj,probe:boolean){
    }
    if(d.aiTarget)for(const s of ['chatgpt.com','openai.com','oaistatic.com','oaiusercontent.com','chat.com'])list.push('DOMAIN-SUFFIX,'+s+','+ai)
    if(d.globalAI){
-    if(normal){provider('AI-CN','ai-cn');for(const s of dest.cn)list.push('DOMAIN-SUFFIX,'+s+',DIRECT');list.push('RULE-SET,AI-CN,DIRECT')}
-    provider('AI-World','ai-world');list.push('RULE-SET,AI-World,'+ai)
+    if(normal){provider('AI-CN');for(const s of dest.cn)list.push('DOMAIN-SUFFIX,'+s+',DIRECT');list.push('RULE-SET,AI-CN,DIRECT')}
+    provider('AI-World');list.push('RULE-SET,AI-World,'+ai)
     for(const s of dest.world)list.push('DOMAIN-SUFFIX,'+s+','+ai)
    }
    if(normal&&d.chinaRules){
-    provider('CN-Domain','geosite');provider('CN-IP','geoip')
+    provider('CN-Domain');provider('CN-IP')
     list.push('RULE-SET,CN-Domain,DIRECT','RULE-SET,CN-IP,DIRECT,no-resolve')
     // A fake IP becomes a hostname before rule evaluation. Only resolve it
     // for the IP fallback when neither domain set has decided its route.
     // The opt-in world list never requires a DNS round trip to decide the default.
     if(d.unmatched!=='DIRECT'||d.worldList===true){
-      provider('World-Domain','world')
-      list.push('RULE-SET,World-Domain,NEXUS')
+      if(d.serviceIPs)for(const id of ['Telegram-IP','Google-IP','Meta-IP','X-IP','Netflix-IP']){
+        provider(id); list.push('RULE-SET,'+id+',NEXUS,no-resolve')
+      }
+      for(const id of d.compactWorld?['Google-Domain','GreatFire-Domain','World-Extra']:['World-Domain']){
+        provider(id); list.push('RULE-SET,'+id+',NEXUS')
+      }
       if(d.unmatched!=='DIRECT')list.push('RULE-SET,CN-IP,DIRECT')
     }
    }
@@ -137,7 +147,7 @@ export function plan(d:Obj,probe:boolean){
     'proxy-server-nameserver':domestic,
     'direct-nameserver':domestic,'direct-nameserver-follow-policy':false,
     nameserver:['https://1.1.1.1/dns-query#NEXUS','https://8.8.8.8/dns-query#NEXUS'],
-    'nameserver-policy':{'+.local': ['system'], '+.lan':['system'],
+    'nameserver-policy':{'+.local': ['system'], '+.lan':['system'],'rule-set:LAN-Domain':['system'],
       ...(d.chinaRules?{'rule-set:CN-Domain':domestic}:{})}
   })
   if(coreDns&&d.ipv6)cfg.dns['fake-ip-range6']='fd77:6e78:7072::1/64'

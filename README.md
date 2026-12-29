@@ -4,8 +4,8 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 
 | 平台 | 版本 | 网络接入 | 安装包选择 |
 | --- | --- | --- | --- |
-| Windows x64 | 0.5.18 | 系统代理或本地端口 | [安装版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.18/NexusProxy-0.5.18-Setup-x64.exe) · [便携版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.18/NexusProxy-0.5.18-x64.exe) |
-| Android 10 及以上 | 0.7.5 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.5/NexusProxy-0.7.5-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.5/NexusProxy-0.7.5-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.5) |
+| Windows x64 | 0.5.19 | 系统代理或本地端口 | [安装版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.19-android-0.7.6/NexusProxy-0.5.19-Setup-x64.exe) · [便携版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.19-android-0.7.6/NexusProxy-0.5.19-x64.exe) |
+| Android 10 及以上 | 0.7.6 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.19-android-0.7.6/NexusProxy-0.7.6-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.19-android-0.7.6/NexusProxy-0.7.6-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/win-0.5.19-android-0.7.6) |
 
 [版本记录](CHANGELOG.md) · [发布页](https://github.com/wudhh525/NexusProxy/releases)
 
@@ -20,11 +20,17 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 7. Android「分流 → 绕过大陆」默认在国内 IP 复核时用系统或国内 DNS 解析未分类域名，境外库命中的域名仍交给主线路。希望未分类域名也通过代理查询时，选「代理复核」。如遇图片白屏，可断开后选「国内真实 IP」（需要内核 DNS），再连接。此选项下国内 DNS 仍本地解析，切全局后新连接走代理。
 8. 「诊断 → 分流诊断 → 测抖音」显示公开服务和图片域名的实际出口，并读取一张小图标。它不登录账号，也不读取评论；HTTP 403 / 404 只表示收到响应。
 
+## 分流资源
+
+- 打开「分流规则 → 分流资源」。完整名单使用 GeoSite geolocation-!cn；精简名单参考 [v2rayNG 的境外名单](https://github.com/2dust/v2rayNG/blob/49a17b3da81381fd7e22a23617f71a6bb4988831/V2rayNG/app/src/main/assets/custom_routing_black)，使用 Google、GFW、GreatFire。只选其一，不把两份重叠的名单叠加。修改名单或 IP 选项需先断开，更新已加载的资源无需断开。
+- 两套名单都适用于「绕过大陆」与「境外名单」，区别在于未命中时的默认出口。优先级：局域网与本机 → 手动规则 → AI → 国内域名和已知国内 IP → 可选境外服务 IP → 境外域名 → 预设兜底。「绕过大陆」会再解析未知域名做国内 IP 复核，「境外名单」则直接直连。IP 段可能由多个网站共用，因此境外服务 IP 补充默认关闭。
+- 参考 [FlClash 的资源管理](https://github.com/concord-net/FlClash/blob/3bd22c49e67c1ae805a6278d102bd317435ad844/lib/providers/actions/geo_resource.dart)，提供按需加载、资源明细和可选每日更新。实际规则取自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat/tree/meta/geo)，采用 Mihomo 原生 MRS。没有额外下载整套 MMDB / ASN；资源页中的条数是规则条目，不是 IP 地址个数或实际命中次数。
+
 ## 代码与构建
 
 - `src/`、`desktop/`：Vue 桌面界面和 Tauri / Rust 后端。
 - `android/ui/`、`android/app/`：移动界面、Java 服务及网络逻辑。
-- `shared/`：共用分享模块。两端在仓库根目录共用 npm 依赖。
+- `shared/`：共用分享模块、分流资源目录及明细组件。两端在仓库根目录共用 npm 依赖。
 - `rules/`、`android/rules/`：两端各自的初始规则。构建依赖的内核及第三方库随对应项目保存，许可证见各目录的 LICENSE 文件。
 
 在 Windows 上使用 PowerShell 7、Node.js 22.12+。从仓库根目录执行：

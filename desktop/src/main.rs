@@ -201,6 +201,7 @@ fn run(state: Shared, op: String, d: V, progress:Progress) -> R<V> {
             return Err("线路已切换".into());
         }
         snap["generation"] = json!(generation);
+        if d == "idle" { snap["ruleCounts"] = s.active.as_ref().unwrap().rule_counts(); }
         if let Some(plan) = &s.launch {
             for key in ["mode", "worldList", "unmatched", "chinaRules"] {
                 snap[key] = plan[key].clone();

@@ -5,19 +5,46 @@ import java.util.concurrent.*;
 import org.json.*;
 import okhttp3.*;
 class Rules {
- static final String[] names={"geosite","geoip","ai-world","ai-cn","world"};
- static final String[] paths={"geosite/cn","geoip/cn","geosite/category-ai-!cn","geosite/category-ai-cn","geosite/geolocation-!cn"};
- static final String[] keys={"domains","ips","ai","mainland","world"};
- static JSONObject built()throws Exception{return obj("builtin",true,"rev","72a5474a02fc0877e3471fb9fe37c6c9ddc012cd","date","2026-12-22","domains",110177,"ips",5427,"ai",250,"mainland",140,"world",26855);}
+ // Shared with desktop and the plan generator; one revision for the whole set.
+ static final String[] names,paths,keys,providers;
+ static final int[] minimum;
+ static final String bundled;
+ static {
+  try{
+   JSONObject catalog=new JSONObject(asset("routeSets.json"));
+   JSONArray sets=catalog.getJSONArray("sets");int n=sets.length();
+   names=new String[n];paths=new String[n];keys=new String[n];providers=new String[n];minimum=new int[n];
+   JSONObject data=obj("builtin",true,"rev",catalog.getString("rev"),"date",catalog.getString("date"),"sizes",new JSONObject());
+   for(int i=0;i<n;i++){
+    JSONObject s=sets.getJSONObject(i);
+    names[i]=s.getString("file");paths[i]=s.getString("path");keys[i]=s.getString("key");providers[i]=s.getString("id");
+    minimum[i]=s.getInt("min");data.put(keys[i],s.getInt("count"));
+    data.getJSONObject("sizes").put(providers[i],s.getLong("bytes"));
+   }
+   bundled=data.toString();
+  }catch(Exception e){throw new ExceptionInInitializerError(e);}
+ }
+ static JSONObject built()throws Exception{return new JSONObject(bundled);}
  static synchronized JSONObject info()throws Exception{
   String meta=prefs().getString("rules",null);
   if(meta==null)return built();
   try{
    JSONObject m=new JSONObject(meta);
    String rev=m.getString("rev");require(rev.matches("[a-f0-9]{40}"),"版本无效");
-   // Four-provider caches predate the world set. Do not discard their CN/AI updates.
-   if(!m.has("world")&&!m.has("sha-world"))m.put("incomplete",true).put("world",built().getInt("world"));
-   for(String name:names)if(!fromAssets(m,name))require(file("rules-"+rev+"/"+name+".mrs").length()>0,"缺少规则");
+   // Keep every previously verified file. Only missing *new* sets come from assets.
+   JSONObject base=built();
+   for(int i=4;i<names.length;i++){
+     if(!m.has(keys[i])&&!m.has("sha-"+names[i]))
+       m.put("incomplete",true).put("bundled-"+names[i],true).put(keys[i],base.getInt(keys[i]));
+   }
+   JSONObject sizes=new JSONObject();
+   for(int i=0;i<names.length;i++){
+     long length=fromAssets(m,names[i])?base.getJSONObject("sizes").getLong(providers[i])
+         :file("rules-"+rev+"/"+names[i]+".mrs").length();
+     require(length>0,"缺少规则");
+     sizes.put(providers[i],length);
+   }
+   m.put("sizes",sizes);
    return m;
   }catch(Exception bad){return built().put("fallback",true);}
  }
@@ -25,7 +52,7 @@ class Rules {
   return android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(body),android.util.Base64.NO_WRAP);
  }
  static boolean fromAssets(JSONObject m,String f){
-   return m.optBoolean("builtin")||("world".equals(f)&&m.optBoolean("incomplete"));
+   return m.optBoolean("builtin")||m.optBoolean("bundled-"+f);
  }
  static byte[] source(JSONObject m,String f)throws Exception{
    String name=f+".mrs";
@@ -66,7 +93,6 @@ class Rules {
   }
   return false;
  }
- static final String[] providers={"CN-Domain","CN-IP","AI-World","AI-CN","World-Domain"};
  static JSONObject counts(Core c,JSONObject requested,JSONObject expected,JSONObject previous)throws Exception{
    JSONObject result=new JSONObject();
    if(requested==null||requested.length()==0)return result;
@@ -81,7 +107,7 @@ class Rules {
       String id=providers[i];if(!requested.has(id))continue;
       JSONObject item=loaded.optJSONObject(id);
       int n=item==null?0:item.optInt("ruleCount");
-      if(n<(id.startsWith("AI-")?50:1000)||n>8000000){missing=id+" 未加载或条数异常："+n;break;}
+      if(n<minimum[i]||n>8000000){missing=id+" 未加载或条数异常："+n;break;}
       int want=expected==null?0:expected.optInt(keys[i]);
       if(want>0&&n!=want){missing=id+" 数量回读不符：期望 "+want+"，当前 "+n;break;}
       if(previous!=null&&previous.has(id)&&previous.getString(id).equals(item.optString("updatedAt"))){
@@ -97,7 +123,7 @@ class Rules {
  static void verify(File src,JSONObject meta)throws Exception{
    JSONObject p=new JSONObject();JSONArray rules=new JSONArray();
    for(int i=0;i<names.length;i++){
-     p.put(providers[i],obj("type","file","behavior",i==1?"ipcidr":"domain","format","mrs","path","./"+names[i]+".mrs"));
+     p.put(providers[i],obj("type","file","behavior",paths[i].startsWith("geoip/")?"ipcidr":"domain","format","mrs","path","./"+names[i]+".mrs"));
      rules.put("RULE-SET,"+providers[i]+",REJECT");
    }
    JSONObject cfg=obj("mode","rule","allow-lan",false,"bind-address","127.0.0.1","rule-providers",p,
@@ -160,6 +186,8 @@ class Rules {
    byte[] body=Downloads.fetch("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"+rev+"/geo/"+paths[i]+".mrs",step,10<<20,null);
    require(body.length>100&&(body[0]&255)==40&&(body[1]&255)==181&&(body[2]&255)==47&&(body[3]&255)==253,"响应不是有效 MRS 压缩文件");
    m.put("sha-"+names[i],digest(body));
+   if(!m.has("sizes"))m.put("sizes",new JSONObject());
+   m.getJSONObject("sizes").put(providers[i],body.length);
    File saved=new File(dir,names[i]+".mrs");
    Downloads.stage("写入并校验 "+providers[i]);
    write(saved,body);
@@ -176,6 +204,9 @@ class Rules {
     try{
      JSONObject data=new JSONArray(Downloads.text("https://api.github.com/repos/MetaCubeX/meta-rules-dat/commits?sha=meta&per_page=1",step)).getJSONObject(0);
      rev=data.getString("sha");require(rev.matches("[a-f0-9]{40}"),"规则版本号无效");
+     String date=data.getJSONObject("commit").getJSONObject("committer").getString("date");
+     require(date.length()==20&&date.endsWith("Z"),"规则版本日期无效");
+     require(date.compareTo(prev.optString("date"))>=0,"远程规则早于本地，未降级");
      if(rev.equals(prev.getString("rev"))&&!prev.optBoolean("fallback")){
        boolean ok=true,legacy=false;
        JSONObject validated=new JSONObject(prev.toString());
@@ -186,8 +217,10 @@ class Rules {
          else if(!hash.equals(prev.optString("sha-"+f)))ok=false;
        }
        if(ok&&prev.optBoolean("incomplete")){
-         int i=names.length-1;
-         download(i,rev,file("rules-"+rev),validated,step="补齐境外域名库");
+         for(int i=0;i<names.length;i++)if(validated.optBoolean("bundled-"+names[i])){
+           download(i,rev,file("rules-"+rev),validated,step="补齐 "+providers[i]);
+           validated.remove("bundled-"+names[i]);
+         }
          validated.remove("incomplete");legacy=true;
        }
        if(ok){
@@ -198,7 +231,7 @@ class Rules {
        // Avoid overwriting any active files on repair.
        throw new UserError("本地规则损坏，请先恢复内置，再重新更新");
      }
-     JSONObject m=obj("rev",rev,"date",data.getJSONObject("commit").getJSONObject("committer").getString("date"),"builtin",false);
+     JSONObject m=obj("rev",rev,"date",date,"builtin",false);
      File dir=file("rules-"+rev);
      require(dir.isDirectory()||dir.mkdirs(),"无法创建应用私有规则目录，请检查存储空间");
      require(dir.canWrite()&&dir.getUsableSpace()>20L*1024*1024,"目录不可写或剩余空间小于 20 MB");

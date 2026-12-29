@@ -38,7 +38,19 @@ final class Core {
    if(!plan.optBoolean("gateGlobal"))return;
    JSONObject cfg=plan.getJSONObject("cfg"),p=cfg.optJSONObject("rule-providers");
    cfg.put("tcp-concurrent",plan.optBoolean("tcpRace",false));
-   if(p==null||p.has("World-Domain")||!p.has("CN-Domain")||!p.has("CN-IP"))return;
+   if(p!=null&&!p.has("LAN-Domain")&&plan.optBoolean("threeModes")){
+     // Previously saved tile/boot plans carry a compiled copy of both route tables.
+     for(JSONArray table:new JSONArray[]{cfg.getJSONArray("rules"),cfg.getJSONObject("sub-rules").getJSONArray("NX-START")}){
+       for(int i=0;i<table.length();i++)if("DOMAIN-SUFFIX,lan,DIRECT".equals(table.optString(i))){
+         for(int j=table.length();j>i+1;j--)table.put(j,table.get(j-1));
+         table.put(i+1,"RULE-SET,LAN-Domain,DIRECT");
+         p.put("LAN-Domain",obj("type","file","behavior","domain","format","mrs","path","./private.mrs"));
+         cfg.getJSONObject("dns").getJSONObject("nameserver-policy").put("rule-set:LAN-Domain",new JSONArray().put("system"));
+         break;
+       }
+     }
+   }
+   if(p==null||p.has("World-Extra")||p.has("World-Domain")||!p.has("CN-Domain")||!p.has("CN-IP"))return;
    JSONArray rules=cfg.getJSONArray("rules");int last=rules.length()-1;
    if(last<2||!"MATCH,NEXUS".equals(rules.optString(last))||
        !"RULE-SET,CN-IP,DIRECT,no-resolve".equals(rules.optString(last-1))||
@@ -51,13 +63,13 @@ final class Core {
  // here makes rule selection itself depend on the node being healthy.
  static void mainlandDns(JSONObject cfg,JSONObject plan)throws Exception{
    JSONObject providers=cfg.optJSONObject("rule-providers");
-   if(providers==null||!providers.has("CN-IP")||!providers.has("CN-Domain")||!providers.has("World-Domain"))return;
+   if(providers==null||!providers.has("CN-IP")||!providers.has("CN-Domain")||!(providers.has("World-Domain")||providers.has("World-Extra")))return;
    JSONObject dns=cfg.getJSONObject("dns"),policy=dns.getJSONObject("nameserver-policy");
    String lookup=plan.optString("cnLookup","local");
    if("proxy".equals(lookup))return;
    JSONArray remote=dns.getJSONArray("nameserver"),domestic=dns.getJSONArray("direct-nameserver");
-   policy.put("rule-set:World-Domain",remote);
-   if(providers.has("AI-World"))policy.put("rule-set:AI-World",remote);
+   for(String id:new String[]{"World-Domain","World-Extra","Google-Domain","GreatFire-Domain","AI-World"})
+     if(providers.has(id))policy.put("rule-set:"+id,remote);
    dns.put("nameserver",domestic);
    // HTTPDNS and cached IPs can arrive without a mapped host. Only inspect
    // configured HTTP/TLS/QUIC ports and never replace the application's target.
@@ -66,7 +78,8 @@ final class Core {
    if(!"real".equals(lookup)||!plan.optBoolean("coreDns"))return;
    // Preserve domain identity for explicit proxy/reject decisions, even when
    // several domains share one CDN IP. The rest of the world stays on fake IPs.
-   JSONArray filter=new JSONArray(),rules=cfg.getJSONArray("rules");
+   // LocalDns.verify requires a synthetic reply. The private dataset includes *.test.
+   JSONArray filter=new JSONArray().put("DOMAIN,nexus.test,fake-ip"),rules=cfg.getJSONArray("rules");
    for(int i=0;i<rules.length();i++){
      String r=rules.getString(i);
      if(r.equals("RULE-SET,CN-Domain,DIRECT"))break;
@@ -74,6 +87,7 @@ final class Core {
        filter.put(r.substring(0,r.lastIndexOf(',')+1)+"fake-ip");
    }
    if(providers.has("AI-World"))filter.put("RULE-SET,AI-World,fake-ip");
+   if(providers.has("LAN-Domain"))filter.put("RULE-SET,LAN-Domain,real-ip");
    filter.put("RULE-SET,CN-Domain,real-ip").put("MATCH,fake-ip");
    dns.put("fake-ip-filter-mode","rule").put("fake-ip-filter",filter);
  }
@@ -191,6 +205,7 @@ final class Core {
        routing.applyMode(mode);
        Net.checkDns(routing,true);
      }
+     report.put("分流资源 · 已核对 "+routing.counts.length()+" 个规则集 · "+(routing.counts.has("World-Extra")?"精简名单":"完整名单"));
      report.put("连接配置 · 分流切换和 SOCKS5 → 内核 DNS 回读通过");
    }catch(Throwable e){report.put("连接配置 · "+error(e));}
    finally{if(routing!=null)routing.close();}

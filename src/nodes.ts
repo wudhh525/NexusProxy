@@ -55,6 +55,10 @@ export type Prefs = {
   globalAI: boolean;
   chinaRules: boolean;
   worldList: boolean;
+  compactWorld: boolean;
+  serviceIPs: boolean;
+  autoRules: boolean;
+  rulesAt: number;
   cnLookup: "local" | "proxy";
   tcpRace: boolean;
   hotkeys: string[];

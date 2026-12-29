@@ -12,7 +12,7 @@ let seq=0
  callbacks.get(id)?.sink?.onmessage?.(JSON.parse(data))
 }
 export async function api(op:string,d:any=null,sink?:Channel<Obj>):Promise<any>{
- if(op==="selfTest")d=diagnosticPlan()
+ if(op==="selfTest")d=diagnosticPlan(d?.compactWorld===true)
  if(["probe","start","probe_exit"].includes(op))d=plan(d,op!=="start")
  return dispatch(op,JSON.stringify(d),sink)
 }

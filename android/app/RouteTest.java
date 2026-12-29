@@ -15,7 +15,7 @@ final class RouteTest {
    long link=t.linkEpoch;
    final String image="lf1-cdn-tos.bytegoofy.com";
    String[] sites=douyin?new String[]{"aweme.snssdk.com","p3.douyinpic.com","p3-dy-ipv6.byteimg.com",image}
-     :new String[]{"www.baidu.com","www.qq.com","223.5.5.5","www.cloudflare.com"};
+     :new String[]{"www.baidu.com","www.qq.com","223.5.5.5","www.cloudflare.com","www.gstatic.com","example.org"};
    for(String h:sites){
      require(Tunnel.live==c,"连接已改变，请重新诊断");
      JSONObject row=obj("host",h);
