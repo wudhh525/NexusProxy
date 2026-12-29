@@ -8,7 +8,7 @@ import java.util.concurrent.*;
 import org.json.*;
 class Net {
  static final String PING="https://www.gstatic.com/generate_204";
- static Request request(String url){return new Request.Builder().url(url).header("User-Agent","NexusProxy/0.7.6 Android").header("Cache-Control","no-cache").build();}
+ static Request request(String url){return new Request.Builder().url(url).header("User-Agent","NexusProxy/0.7.7 Android").header("Cache-Control","no-cache").build();}
  static JSONObject subscription(JSONObject d)throws Exception{
   String url=d.getString("url"),tag=d.optString("etag");
   HttpUrl u=HttpUrl.parse(url);require(u!=null&&u.isHttps()&&u.username().isEmpty()&&u.password().isEmpty(),"订阅仅允许 HTTPS 链接");
@@ -46,7 +46,8 @@ class Net {
    }
    for(android.net.RouteInfo r:props.getRoutes())
     if(r.isDefaultRoute()&&r.getDestination().getAddress() instanceof java.net.Inet6Address)route=true;
-   return obj("metered",!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED),"kind",caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)?"Wi-Fi":caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)?"移动数据":"当前网络","known",true,"v6",addr&&route);
+   return obj("metered",!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED),"kind",caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)?"Wi-Fi":caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)?"移动数据":"当前网络","known",true,"v6",addr&&route,
+     "httpProxy",props.getHttpProxy()!=null||cm.getDefaultProxy()!=null,"privateDns",props.getPrivateDnsServerName()!=null);
   }catch(RuntimeException ignored){return status;}
  }
  static String failure(Core c,String id,Exception e)throws Exception{

@@ -22,10 +22,12 @@ public final class Tunnel extends VpnService {
  JSONObject plan;
  volatile boolean forwarding,closing,starting;
  volatile String dnsMode="";
+ volatile JSONObject appliedScope;
  JSONObject metrics()throws Exception{
    boolean up=forwarding&&tun!=null&&TProxyService.TProxyIsRunning();
    JSONObject result=obj("active",up,"dns",dnsMode);
    if(up){
+     result.put("scope",appliedScope);
      long[] s=TProxyService.TProxyGetStats();
      if(s!=null&&s.length>=4){
        result.put("sent",Math.max(0,s[0]));
@@ -237,6 +239,11 @@ public final class Tunnel extends VpnService {
      require(plan!=null&&(!"BOOT".equals(action)||plan.optBoolean("system")),"请先在应用中连接一次");
      if(pending==null)Core.upgradePlan(plan);
      issue=registered?"":"系统未允许监听网络切换，请在切换后手动验证线路";
+     if(pending==null&&plan.optBoolean("system")){
+       JSONObject profile=load("profile");
+       AppScope.read(plan).checkRestore(profile);
+       onProfile(profile);
+     }
      try{if(cachedCountries==null)onProfile(load("profile"));countries=cachedCountries;}catch(Exception ignored){}
      connect();
      prefs().edit().putBoolean("resume",prefs().getBoolean("keep",plan.optBoolean("keepAlive",true))).apply();
@@ -249,9 +256,18 @@ public final class Tunnel extends VpnService {
    return START_STICKY;
  }
  void connect()throws Exception{
+  boolean vpn=plan.optBoolean("system");
+  Builder builder=null;
+  JSONObject scope=null;
+  if(vpn){
+    require(prepare(this)==null,"请重新授权 VPN");
+    builder=new Builder();
+    scope=AppScope.read(plan).apply(builder);
+    if(isLockdownEnabled())scope.put("lockdown",true);
+  }
   Core c=new Core(plan,false);
   try{
-    if(plan.optBoolean("system")){
+    if(vpn){
       require(prepare(this)==null,"请重新授权 VPN");
       int mtu=plan.optInt("mtu",1400);if(mtu<1280||mtu>1500)mtu=1400;
       boolean v6=plan.optBoolean("ipv6",true);
@@ -261,20 +277,10 @@ public final class Tunnel extends VpnService {
         catch(Exception badDns){throw new UserError("内核 DNS 自检失败，未接管手机流量。请在网络设置中切换到兼容 DNS 再连接");}
       }
       dnsMode=coreDns?"core":"mapped";
-      Builder builder=new Builder().setSession("NexusProxy").setMtu(mtu).setMetered(false)
+      builder.setSession("NexusProxy").setMtu(mtu).setMetered(false)
        .addAddress("172.19.0.1",30).addRoute("0.0.0.0",0).addDnsServer("172.19.0.2")
        .setConfigureIntent(open()).setBlocking(false);
-      boolean only=plan.optBoolean("onlyApps");int count=0,missingApps=0;if(!only)builder.addDisallowedApplication(getPackageName());
       if(v6)builder.addAddress("fdfe:dcba:9876::1",126).addRoute("::",0);
-      JSONArray excluded=plan.optJSONArray("exclude");
-      if(excluded!=null)for(int i=0;i<excluded.length();i++){
-         String name=excluded.optString(i);
-         require(name.matches("[a-zA-Z0-9_.]+")&&!name.equals(getPackageName()),"应用包名无效");
-         try{if(only)builder.addAllowedApplication(name);else builder.addDisallowedApplication(name);count++;}
-         catch(android.content.pm.PackageManager.NameNotFoundException missing){missingApps++;}
-      }
-      require(!only||count>0,"白名单没有可用应用，未接管任何流量，请重新选择");
-      if(missingApps>0)issue="有 "+missingApps+" 个包名不可用，已保留名单，请核对应用分流";
       tun=builder.establish();require(tun!=null,"未获得 VPN 授权");
       String conf="tunnel:\n  mtu: "+mtu+"\n  ipv4: 172.19.0.1\n"+(v6?"  ipv6: 'fdfe:dcba:9876::1'\n":"")+
       "socks5:\n  port: "+c.port+"\n  address: 127.0.0.1\n  udp: 'udp'\n"+
@@ -285,6 +291,7 @@ public final class Tunnel extends VpnService {
       long deadline=now()+1200;
       while(forwarding&&!TProxyService.TProxyIsRunning()&&now()<deadline)Thread.sleep(15);
       require(forwarding&&TProxyService.TProxyIsRunning(),"VPN 转发模块启动失败");
+      appliedScope=scope;
     }
     activeNode=plan.optString("selected");
     lastText="";lastBytesTime=now();lastDown=lastUp=lastNote=lookupTime=0;
@@ -322,6 +329,7 @@ public final class Tunnel extends VpnService {
    Core c=live;live=null;
    if(forwarding){forwarding=false;TProxyService.TProxyStopService();}
    dnsMode="";
+   appliedScope=null;
    if(tun!=null){try{tun.close();}catch(Exception ignored){}tun=null;}
    if(c!=null)c.close();
  }

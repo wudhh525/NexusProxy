@@ -58,6 +58,23 @@ final class Core {
    p.put("World-Domain",obj("type","file","behavior","domain","format","mrs","path","./world.mrs"));
    rules.put(last,"RULE-SET,World-Domain,NEXUS").put("RULE-SET,CN-IP,DIRECT").put("MATCH,NEXUS");
  }
+ // Android probes the VPN DNS server for DNS-over-TLS. NX-DNS speaks plain
+ // DNS only; feeding a TLS ClientHello to its length-prefixed reader hangs.
+ // Limit the guard to our virtual resolver, not other DNS servers or private DNS.
+ static void virtualDns(JSONObject cfg,JSONObject plan)throws Exception{
+   if(!plan.optBoolean("system")||!plan.optBoolean("threeModes"))return;
+   JSONObject sub=cfg.getJSONObject("sub-rules");
+   for(JSONArray rules:new JSONArray[]{cfg.getJSONArray("rules"),sub.getJSONArray("NX-START"),sub.getJSONArray("NX-LOCAL")}){
+     // The first two entries in the main table are indexed switches.
+     int at=rules==cfg.getJSONArray("rules")?2:0;
+     if(plan.optBoolean("coreDns")){
+       require("IP-CIDR,172.19.0.2/32,NX-DNS,no-resolve".equals(rules.optString(at)),"虚拟 DNS 规则缺失，请重新连接");
+       rules.put(at++,"AND,((DST-PORT,53),(IP-CIDR,172.19.0.2/32,no-resolve)),NX-DNS");
+     }
+     for(int j=rules.length();j>at;j--)rules.put(j,rules.get(j-1));
+     rules.put(at,"IP-CIDR,172.19.0.2/32,REJECT,no-resolve");
+   }
+ }
  // Apply to the final per-run copy, including plans restored by the tile/boot service.
  // CN-IP needs a local view of unclassified CDN names. Using only remote DoH
  // here makes rule selection itself depend on the node being healthy.
@@ -223,7 +240,10 @@ final class Core {
    dir=new File(app.getCacheDir(),"run-"+token());require(dir.mkdirs(),"无法创建内核目录");
    try{
      JSONObject cfg=new JSONObject(plan.getJSONObject("cfg").toString());
-     if(!test&&plan.optBoolean("gateGlobal"))mainlandDns(cfg,plan);
+     if(!test&&plan.optBoolean("gateGlobal")){
+       virtualDns(cfg,plan);
+       mainlandDns(cfg,plan);
+     }
      if(validateDir!=null)for(String name:Rules.names){
        File src=new File(validateDir,name+".mrs");
        write(new File(dir,src.getName()),read(new FileInputStream(src),10<<20));

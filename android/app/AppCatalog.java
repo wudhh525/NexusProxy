@@ -48,10 +48,13 @@ final class AppCatalog {
    int result=order.compare(labels.get(a),labels.get(b));
    return result==0?a.compareTo(b):result;
   });
+  Map<Integer,Integer> counts=new HashMap<>();
+  for(ApplicationInfo app:apps.values())counts.merge(app.uid,1,Integer::sum);
   JSONArray rows=new JSONArray();
   for(String pkg:packages){
    boolean system=(apps.get(pkg).flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;
-   rows.put(obj("pkg",pkg,"label",labels.get(pkg),"system",system));
+   int uid=apps.get(pkg).uid;
+   rows.put(obj("pkg",pkg,"label",labels.get(pkg),"system",system,"uid",uid,"shared",counts.get(uid)>1));
   }
   visible=Collections.unmodifiableMap(apps);
   icons.evictAll();

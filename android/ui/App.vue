@@ -203,6 +203,8 @@ const appText=computed({
 const appSet=(value:string)=>new Set(value.split(/[\s,，;；]+/).filter(Boolean));
 const allowedApps=computed(()=>appSet(p.includeApps)),bypassedApps=computed(()=>appSet(p.exclude));
 const chosenApps=computed(()=>p.onlyApps?allowedApps.value:bypassedApps.value);
+const scopeProblem=ref("");
+watch([()=>p.onlyApps,appText,()=>p.system],()=>{scopeProblem.value=""});
 const savingApps=ref(false);
 async function applyApps(value:string){
   if(locked.value||testing.value||savingApps.value)return;
@@ -665,7 +667,8 @@ function config(
   if (!validate) nodes = nodes.filter((n) => !blocked(n));
   return {
     ipv6: validate || p.ipv6,
-    dnsMode:p.dnsMode,mtu:p.mtu,onlyApps:p.onlyApps,exclude:[...chosenApps.value],
+    dnsMode:p.dnsMode,mtu:p.mtu,
+    appScope:{mode:p.onlyApps?"allow":"bypass",packages:[...chosenApps.value]},
     keepAlive: p.keepAlive,
     interval: p.interval,
     tolerance: p.tolerance,
@@ -1075,6 +1078,20 @@ function toggleAI() {
 const worldOnly=computed(()=>p.chinaRules&&p.unmatched==="DIRECT"&&p.worldList);
 const rulePreset=computed(()=>worldOnly.value?"world":p.unmatched==="DIRECT"?"list":p.chinaRules?"china":"custom");
 const routingPreset=computed(()=>p.mode==="rule"?rulePreset.value:p.mode);
+const appRouting=computed(()=>{
+  if(p.mode==="direct")return "全部直连，不走节点";
+  if(p.mode==="all")return "全局代理，局域网除外";
+  if(worldOnly.value)return "仅境外名单走代理，未命中直连";
+  if(p.unmatched==="DIRECT")return "仅指定目标走代理，未命中直连";
+  return p.chinaRules?"绕过大陆，国内直连":"自定义优先，未命中走代理";
+});
+const liveScope=computed(()=>stats.value.vpn?.active?stats.value.vpn.scope:null);
+const scopeSummary=computed(()=>{
+  const s=liveScope.value;
+  if(!s)return "";
+  const group=s.uids<s.count?"（"+s.uids+" 个 UID）":"";
+  return (s.only?"白名单 · 仅接管 ":"黑名单 · 绕过 ")+s.count+" 个应用"+group;
+});
 let routeRevision = 0;
 async function switchMode(next: string) {
   if (busy.value || p.mode === next || !["rule", "all","direct"].includes(next)) return;
@@ -1445,7 +1462,10 @@ async function poll() {
   try {
     const s = await api("status", page.value === 4);
     if (epoch !== revision) return;
-    if (s.error) notice(s.error, true);
+    if (s.error) {
+      if(s.error.startsWith("应用分流"))scopeProblem.value=s.error;
+      notice(s.error, true);
+    }
     if (!s.running) {
       if (running.value) {
         running.value = false;
@@ -1556,8 +1576,14 @@ async function connect(hot = false) {
       throw Error("AI 备用节点不可用，请在分流规则中重新选择");
     if(p.system && p.onlyApps && !chosenApps.value.size)throw Error("请先在「设置 → 网络 → 应用分流」选择至少一个白名单应用")
     if(selected.value)await matchPins([selected.value]);
+    await nextTick();
     if(saveTimer)await save(true);else await queued;
-    await api("start", config());
+    scopeProblem.value="";
+    try{await api("start", config())}
+    catch(e){
+      if(e instanceof Error&&e.message.startsWith("应用分流"))scopeProblem.value=e.message;
+      throw e;
+    }
     resetStats();
     since.value = Date.now();
     running.value = true;
@@ -2315,7 +2341,11 @@ onMounted(async () => {
           <span>{{stats.offline?"内核未响应，请重新连接":p.system&&stats.system===false?"VPN 未运行，请检查系统授权":verified===0?"请单测当前节点，或切换节点后重试。":"VPN 暂无回包。若持续无法上网，断开后切换 DNS 再试。"}}</span>
           <button class="link" @click="settingTab=1;change(6)">网络设置</button>
         </div>
-        <div v-if="running&&p.system&&p.onlyApps" class="networkHint"><span>只代理指定应用，未列入的应用不会通过 VPN。</span><button class="link" @click="settingTab=1;change(6)">查看范围</button></div>
+        <div v-if="!running&&scopeProblem" class="networkHint"><span>{{scopeProblem}}</span><button class="link" @click="open('apps')">核对名单</button></div>
+        <div v-else-if="running&&liveScope&&(liveScope.only||liveScope.count||liveScope.lockdown)" class="networkHint">
+          <span>{{scopeSummary}}<br/>接管后：{{appRouting}}<br v-if="liveScope.lockdown"/>{{liveScope.lockdown?"系统正在阻止非 VPN 流量，绕过的应用可能无法联网。":""}}</span>
+          <button class="link" @click="open('apps')">查看名单</button>
+        </div>
         <div class="card phonePanel">
           <div class="space"><button class="link" @click="settingTab=1;change(6)">{{policies[p.policy]}} <ChevronDown/></button>
             <div class="seg"><button v-for="m in ['rule','all','direct']" :class="{sel:p.mode===m}" :disabled="!!busy" @click="switchMode(m)">{{m==='rule'?'规则':m==='direct'?'直连':'全局'}}</button></div>
@@ -3263,7 +3293,7 @@ onMounted(async () => {
             连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.6 · Android {{abi}}</span
+            <span>NexusProxy 0.7.7 · Android {{abi}}</span
             ><button
               class="link"
               @click="
@@ -3310,9 +3340,20 @@ onMounted(async () => {
             <div class="seg wide">
               <button v-for="m in [true,false]" :key="String(m)" :class="{sel:p.onlyApps===m}" :disabled="locked||testing" :aria-pressed="p.onlyApps===m" @click="p.onlyApps=m">{{m?"白名单":"黑名单"}} · {{m?allowedApps.size:bypassedApps.size}}</button>
             </div>
-            <small>{{p.onlyApps?"仅选中应用进入 VPN，其他应用直连。至少选择一项。":"选中应用不经过 VPN，其余应用按规则分流。留空即全部接管。"}}两份名单独立保存。</small>
+            <small>{{p.onlyApps?"仅选中应用进入 VPN，其他应用使用原网络。至少选择一项。":"选中应用使用原网络，其余应用进入 VPN。留空即全部接管。"}}两份名单独立保存。</small>
             <button class="light appManage" @click="open('apps')">{{locked||testing?"查看名单":"选择应用"}} · 已选 {{chosenApps.size}} 个<ChevronRight/></button>
-            <small>{{locked||testing?"断开并结束检测后可修改。":"支持筛选已选、未选及手动添加包名。"}}仅列出系统可见的启动器应用，图标由本机读取。</small>
+            <small v-if="scopeProblem" class="bad">{{scopeProblem}}</small>
+            <small v-if="liveScope">本次 VPN：{{scopeSummary}}</small>
+            <div class="space"><b>接管后的路由</b><button class="link" @click="change(3)">分流规则<ChevronRight/></button></div>
+            <div class="seg wide">
+              <button :disabled="!!busy||!!testing" :class="{sel:p.mode==='rule'}" @click="switchMode('rule')">按规则分流</button>
+              <button :disabled="!!busy||!!testing" :class="{sel:p.mode==='all'}" @click="switchMode('all')">{{p.onlyApps?'仅名单内全局代理':'名单外全局代理'}}</button>
+            </div>
+            <small>当前：{{appRouting}}。与首页路由模式同步，不改变应用范围。{{p.aiBackup||p.aiTarget&&p.aiTarget!=="NEXUS"?"AI 仍使用指定线路。":""}}</small>
+            <small v-if="liveScope?.lockdown" class="bad">系统正在阻止非 VPN 流量，未接管的应用可能无法联网。</small>
+            <small v-if="network.httpProxy" class="bad">原网络设有 HTTP 代理。绕过 VPN 的应用仍可能使用该代理，请核对 Wi-Fi 代理设置。</small>
+            <small v-if="network.privateDns">系统指定了私人 DNS。若网页打不开，请检查该 DNS 在当前网络是否可用。</small>
+            <small>{{locked||testing?"断开并结束检测后可修改。":""}}名单按实际联网的应用生效。网页跳转到外部浏览器时，需单独设置浏览器。修改后请重开目标应用以建立新连接。</small>
           </div>
           <div class="setting">
             <div>多地址并发拨号<small>默认关闭，与 IPv6 独立。若部分 IP 经常超时，可开启并行尝试，但会增加连接数。</small></div>

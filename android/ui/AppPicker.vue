@@ -3,7 +3,7 @@ import {computed, onMounted, onBeforeUnmount, ref, shallowRef, watch} from "vue"
 import {Check, ChevronLeft, ChevronRight, RefreshCw, Search, Undo2, X} from "lucide-vue-next";
 import {api} from "./bridge";
 
-type Item={pkg:string;label:string;system?:boolean};
+type Item={pkg:string;label:string;system?:boolean;uid?:number;shared?:boolean};
 const props=defineProps<{value:string;only:boolean;locked:boolean;saving:boolean;error:string}>();
 const emit=defineEmits<{apply:[value:string];close:[]}>();
 const draft=ref(props.value), previous=ref<string|null>(null), editing=ref(false);
@@ -11,6 +11,8 @@ const items=shallowRef<Item[]>([]), loading=ref(false), failed=ref(""), refresh=
 const term=ref(""), scope=ref("all"), kind=ref("all"), page=ref(0), list=ref<HTMLElement>();
 const failedIcons=ref(new Set<string>());
 const selected=computed(()=>new Set(draft.value.split(/[\s,，;；]+/).filter(Boolean)));
+const sharedSelected=computed(()=>new Set(items.value
+  .filter(a=>a.shared&&selected.value.has(a.pkg)).map(a=>a.uid)));
 const invalid=computed(()=>[...selected.value].some(pkg=>!/^[a-zA-Z0-9_.]+$/.test(pkg)||pkg==="app.nexusproxy.mobile"));
 const readonly=computed(()=>props.locked||props.saving);
 const catalog=computed(()=>{
@@ -108,7 +110,9 @@ onBeforeUnmount(()=>{
             <img v-if="a.system!==undefined&&!failedIcons.has(a.pkg)" :src="'/app-icon/'+encodeURIComponent(a.pkg)+'?v='+refresh"
               alt="" loading="lazy" decoding="async" @error="failedIcons.add(a.pkg)"/>
             <i v-else>{{a.system===undefined?'#':a.label.slice(0,1)}}</i>
-            <span><b>{{a.label}}</b><small>{{a.pkg}}</small></span>
+            <span><b>{{a.label}}</b><small>{{a.pkg}}</small>
+              <small v-if="a.shared" class="shared">共享 UID {{a.uid}}{{!selected.has(a.pkg)&&sharedSelected.has(a.uid)?(only?" · 同组已接管":" · 同组已绕过"):""}}</small>
+            </span>
             <input type="checkbox" :disabled="readonly" :checked="selected.has(a.pkg)" @change="modify('invert',a)"/>
           </label>
           <div v-if="!rows.length" class="catalogEmpty">{{loading?"正在读取本机应用…":scope==="no"&&matches.length?"当前结果已全部选中":"没有符合条件的应用"}}</div>
@@ -124,6 +128,7 @@ onBeforeUnmount(()=>{
         <textarea v-model="draft" :readonly="readonly" @input="previous=null" spellcheck="false" placeholder="com.example.app" aria-label="编辑应用包名"/>
       </template>
       <small v-if="error||invalid" class="bad">{{error||"包名无效或包含星枢代理自身，请手动修正。"}}</small>
+      <small v-else-if="sharedSelected.size" class="shared">Android 按 UID 分流。同一 UID 的应用不能单独设置，勾选其中一个会影响整组。</small>
       <small v-else-if="locked">当前只读，断开 VPN 并停止检测后可修改。</small>
       <small v-else-if="!selected.size">{{only?"白名单为空，连接前请至少选择一项。":"黑名单为空，所有其他应用都将进入 VPN。"}}</small>
       <footer>
@@ -144,6 +149,7 @@ onBeforeUnmount(()=>{
 .catalog h2{font-size:17px;margin:0 0 4px}
 .catalog small{font-size:12px;line-height:1.45;display:block;color:var(--sub)}
 .catalog .bad{color:#ef5555}
+.catalog .shared{color:var(--brand);font-weight:500}
 .catalog button{min-height:38px;font-size:13px;color:var(--brand);padding:0 6px;flex-shrink:0}
 .catalog button svg,.catalogSearch svg{width:17px;height:17px;flex:none}
 .catalogSearch label,.catalogSearch select{display:flex;align-items:center;gap:6px;height:42px;background:var(--fade);border-radius:12px;color:var(--sub);padding:0 9px;min-width:0;font-size:13px}
