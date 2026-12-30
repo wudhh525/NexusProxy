@@ -259,10 +259,12 @@ public final class Tunnel extends VpnService {
   boolean vpn=plan.optBoolean("system");
   Builder builder=null;
   JSONObject scope=null;
+  AppScope policy=null;
   if(vpn){
     require(prepare(this)==null,"请重新授权 VPN");
     builder=new Builder();
-    scope=AppScope.read(plan).apply(builder);
+    policy=AppScope.read(plan);
+    scope=policy.apply(builder);
     if(isLockdownEnabled())scope.put("lockdown",true);
   }
   Core c=new Core(plan,false);
@@ -281,6 +283,7 @@ public final class Tunnel extends VpnService {
        .addAddress("172.19.0.1",30).addRoute("0.0.0.0",0).addDnsServer("172.19.0.2")
        .setConfigureIntent(open()).setBlocking(false);
       if(v6)builder.addAddress("fdfe:dcba:9876::1",126).addRoute("::",0);
+      policy.configureWebProxy(builder,c.port,scope);
       tun=builder.establish();require(tun!=null,"未获得 VPN 授权");
       String conf="tunnel:\n  mtu: "+mtu+"\n  ipv4: 172.19.0.1\n"+(v6?"  ipv6: 'fdfe:dcba:9876::1'\n":"")+
       "socks5:\n  port: "+c.port+"\n  address: 127.0.0.1\n  udp: 'udp'\n"+

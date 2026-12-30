@@ -3,6 +3,7 @@ import RouteResources from "../../shared/RouteResources.vue";
 import routeCatalog from "../../shared/routeSets.json";
 import { ref, reactive, computed, nextTick, onMounted, watch, shallowRef } from "vue";
 import AppPicker from "./AppPicker.vue";
+import {googleLinks} from "./googleScope";
 import { Channel, invoke } from "./bridge";
 import ShareDialog from "../../shared/ShareDialog.vue";
 import { canonical } from "../../shared/share";
@@ -143,6 +144,7 @@ const p = reactive<Prefs>({
   compactWorld: false,
   serviceIPs: false,
   tcpRace: false,
+  whiteWebProxy: true,
   cnLookup: "local",
   aiTarget: "NEXUS",
   aiBackup: "",
@@ -203,6 +205,8 @@ const appText=computed({
 const appSet=(value:string)=>new Set(value.split(/[\s,，;；]+/).filter(Boolean));
 const allowedApps=computed(()=>appSet(p.includeApps)),bypassedApps=computed(()=>appSet(p.exclude));
 const chosenApps=computed(()=>p.onlyApps?allowedApps.value:bypassedApps.value);
+const googleGaps=computed(()=>googleLinks(allowedApps.value));
+const reviewAvailable=computed(()=>p.system&&p.onlyApps&&(googleGaps.value.host||googleGaps.value.play));
 const scopeProblem=ref("");
 watch([()=>p.onlyApps,appText,()=>p.system],()=>{scopeProblem.value=""});
 const savingApps=ref(false);
@@ -612,7 +616,7 @@ function open(m: string) {
   msg.value = "";
 }
 function close() {
-  if(modal.value==="apps"&&savingApps.value)return;
+  if((modal.value==="apps"||modal.value==="links")&&savingApps.value)return;
   if (modal.value==="share") {modal.value="";return}
   if (!busy.value) {
     open("");
@@ -668,7 +672,7 @@ function config(
   return {
     ipv6: validate || p.ipv6,
     dnsMode:p.dnsMode,mtu:p.mtu,
-    appScope:{mode:p.onlyApps?"allow":"bypass",packages:[...chosenApps.value]},
+    appScope:{mode:p.onlyApps?"allow":"bypass",packages:[...chosenApps.value],webProxy:p.onlyApps&&p.whiteWebProxy},
     keepAlive: p.keepAlive,
     interval: p.interval,
     tolerance: p.tolerance,
@@ -1090,7 +1094,8 @@ const scopeSummary=computed(()=>{
   const s=liveScope.value;
   if(!s)return "";
   const group=s.uids<s.count?"（"+s.uids+" 个 UID）":"";
-  return (s.only?"白名单 · 仅接管 ":"黑名单 · 绕过 ")+s.count+" 个应用"+group;
+  const web=s.webProxy==="configured"?" · 网页兼容已配置":s.webProxy==="existing"?" · 已保留原网络代理":s.webProxy==="unsupported"?" · 系统未接受网页兼容设置":"";
+  return (s.only?"白名单 · 仅接管 ":"黑名单 · 绕过 ")+s.count+" 个应用"+group+web;
 });
 let routeRevision = 0;
 async function switchMode(next: string) {
@@ -1731,7 +1736,7 @@ watch(
     p.chinaRules,
     p.worldList,
     p.compactWorld, p.serviceIPs,
-    p.tcpRace,
+    p.tcpRace,p.whiteWebProxy,
     p.cnLookup,
     p.aiTarget,
     p.aiBackup,
@@ -2342,8 +2347,21 @@ onMounted(async () => {
           <button class="link" @click="settingTab=1;change(6)">网络设置</button>
         </div>
         <div v-if="!running&&scopeProblem" class="networkHint"><span>{{scopeProblem}}</span><button class="link" @click="open('apps')">核对名单</button></div>
+        <div v-else-if="!running&&reviewAvailable&&googleGaps.host" class="networkHint">
+          <span>Gemini 由 Google 应用托管，当前白名单未包含 Google 应用。</span>
+          <button class="link" :disabled="locked||!!testing" @click="open('links')">核对关联应用</button>
+        </div>
+        <div v-else-if="!running&&p.system&&p.onlyApps&&p.mode!=='direct'" class="networkHint">
+          <span v-if="allowedApps.size">白名单 · {{allowedApps.size}} 个应用。旧连接可能仍走原网络。若要从首次请求就走代理，请先停止目标应用，连上后再打开。</span>
+          <span v-else>白名单为空，请先选择需要接管的应用。</span>
+          <button class="link" :disabled="locked||!!testing" @click="open('apps')">{{allowedApps.size?"核对名单":"选择应用"}}</button>
+        </div>
         <div v-else-if="running&&liveScope&&(liveScope.only||liveScope.count||liveScope.lockdown)" class="networkHint">
-          <span>{{scopeSummary}}<br/>接管后：{{appRouting}}<br v-if="liveScope.lockdown"/>{{liveScope.lockdown?"系统正在阻止非 VPN 流量，绕过的应用可能无法联网。":""}}</span>
+          <span>{{scopeSummary}}<br/>接管后：{{appRouting}}
+            <template v-if="liveScope.lockdown"><br/>系统正在阻止非 VPN 流量，绕过的应用可能无法联网。</template>
+            <template v-else-if="liveScope.only&&googleGaps.host"><br/>若使用 Gemini，请断开后核对 Google 应用是否已加入。</template>
+            <template v-else-if="liveScope.only&&p.mode!=='direct'"><br/>旧连接可能仍走原网络。可从「查看名单 → 应用信息」停止并重开目标应用。</template>
+          </span>
           <button class="link" @click="open('apps')">查看名单</button>
         </div>
         <div class="card phonePanel">
@@ -3293,7 +3311,7 @@ onMounted(async () => {
             连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.7 · Android {{abi}}</span
+            <span>NexusProxy 0.7.9 · Android {{abi}}</span
             ><button
               class="link"
               @click="
@@ -3342,8 +3360,16 @@ onMounted(async () => {
             </div>
             <small>{{p.onlyApps?"仅选中应用进入 VPN，其他应用使用原网络。至少选择一项。":"选中应用使用原网络，其余应用进入 VPN。留空即全部接管。"}}两份名单独立保存。</small>
             <button class="light appManage" @click="open('apps')">{{locked||testing?"查看名单":"选择应用"}} · 已选 {{chosenApps.size}} 个<ChevronRight/></button>
+            <template v-if="reviewAvailable">
+              <small>{{googleGaps.host?"仅勾选 Gemini 不会接管 Google 应用代发的请求。":"Google 账号登录异常时，可检查是否需要接管 Google Play 服务。"}}</small>
+              <button class="link" @click="open('links')">核对关联应用<ChevronRight/></button>
+            </template>
             <small v-if="scopeProblem" class="bad">{{scopeProblem}}</small>
             <small v-if="liveScope">本次 VPN：{{scopeSummary}}</small>
+            <div v-if="p.onlyApps" class="setting">
+              <div>白名单网页兼容<small>为支持系统代理的浏览器和应用内网页指定本机代理，减少切换后沿用旧连接的问题。仅对本次 VPN 生效，仍按下方路由分流。若应用拒绝 HTTP 代理可关闭。</small></div>
+              <button class="toggle" role="switch" aria-label="白名单网页兼容" :aria-checked="p.whiteWebProxy" :class="{checked:p.whiteWebProxy}" :disabled="locked||!!testing" @click="p.whiteWebProxy=!p.whiteWebProxy"><i/></button>
+            </div>
             <div class="space"><b>接管后的路由</b><button class="link" @click="change(3)">分流规则<ChevronRight/></button></div>
             <div class="seg wide">
               <button :disabled="!!busy||!!testing" :class="{sel:p.mode==='rule'}" @click="switchMode('rule')">按规则分流</button>
@@ -3714,7 +3740,7 @@ onMounted(async () => {
       <p>{{ fatal }}</p>
     </div>
 
-    <AppPicker v-if="modal==='apps'" :value="appText" :only="p.onlyApps" :locked="locked||!!testing" :saving="savingApps" :error="msg" @close="close" @apply="applyApps"/>
+    <AppPicker v-if="modal==='apps'||modal==='links'" :review="modal==='links'" :value="appText" :only="p.onlyApps" :locked="locked||!!testing" :saving="savingApps" :error="msg" @close="close" @apply="applyApps"/>
     <ShareDialog v-else-if="modal==='share'" :items="pickedRows" :mobile="true" :parse="parseNodes" :send="sendNodes" @done="doneSharing" @close="close"/>
     <div v-else-if="modal" class="overlay" @mousedown.self="close">
       <div class="dialog card">

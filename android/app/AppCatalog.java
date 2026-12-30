@@ -11,8 +11,7 @@ import java.util.*;
 import org.json.JSONArray;
 import static app.nexusproxy.mobile.Nexus.*;
 
-// Keep icon decoding off the UI and VPN threads. Only launcher entries returned
-// to this WebView may be requested; no extra package visibility or file access.
+// Only entries returned to the picker may be requested by the WebView.
 final class AppCatalog {
  private static volatile Map<String,ApplicationInfo> visible = Collections.emptyMap();
  private static final LruCache<String, byte[]> icons = new LruCache<String,byte[]>(1024*1024) {
@@ -24,7 +23,7 @@ final class AppCatalog {
   icons.evictAll();
  }
 
- static JSONArray list() throws Exception {
+ static JSONArray list(boolean allowList) throws Exception {
   PackageManager pm=app.getPackageManager();
   Intent launch=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
   Map<String,String> labels=new HashMap<>();
@@ -42,6 +41,21 @@ final class AppCatalog {
    labels.put(pkg,label);
    apps.put(pkg,info);
   }
+  // The Google app hosts Gemini. Play services may handle sign-in without
+  // exposing a launcher activity. Keep the ordinary exclusion list unchanged.
+  Set<String> helpers=new HashSet<>();
+  if(allowList){
+   for(String pkg:new String[]{"com.google.android.googlequicksearchbox","com.google.android.gms"}){
+    if(apps.containsKey(pkg))continue;
+    try{
+     ApplicationInfo info=pm.getApplicationInfo(pkg,0);
+     if(!info.enabled)continue;
+     labels.put(pkg,pkg.endsWith(".gms")?"Google Play 服务":"Google");
+     apps.put(pkg,info);
+     helpers.add(pkg);
+    }catch(PackageManager.NameNotFoundException | SecurityException unavailable){}
+   }
+  }
   List<String> packages=new ArrayList<>(labels.keySet());
   java.text.Collator order=java.text.Collator.getInstance(Locale.getDefault());
   packages.sort((a,b)->{
@@ -54,11 +68,19 @@ final class AppCatalog {
   for(String pkg:packages){
    boolean system=(apps.get(pkg).flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;
    int uid=apps.get(pkg).uid;
-   rows.put(obj("pkg",pkg,"label",labels.get(pkg),"system",system,"uid",uid,"shared",counts.get(uid)>1));
+   rows.put(obj("pkg",pkg,"label",labels.get(pkg),"system",system,"uid",uid,"shared",counts.get(uid)>1,
+     "helper",helpers.contains(pkg),"enabled",apps.get(pkg).enabled));
   }
   visible=Collections.unmodifiableMap(apps);
   icons.evictAll();
   return rows;
+ }
+
+ // Only provide a link to Android's own app details page for a listed launcher.
+ // The user, not the VPN, decides whether to close a running app.
+ static boolean canShowDetails(String pkg){
+  return visible.containsKey(pkg)&&!pkg.equals("com.google.android.gms")
+    &&app.getPackageManager().getLaunchIntentForPackage(pkg)!=null;
  }
 
  static byte[] icon(String pkg){

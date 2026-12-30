@@ -41,7 +41,7 @@ export type Route = {
   enabled?: boolean;
 };
 export type Prefs = {
-  mtu:number;boot:boolean;exclude:string;includeApps:string;onlyApps:boolean;dnsMode:"core"|"mapped";
+  mtu:number;boot:boolean;exclude:string;includeApps:string;onlyApps:boolean;whiteWebProxy:boolean;dnsMode:"core"|"mapped";
   nodes: NodeInfo[];
   subs: Sub[];
   rules: Route[];

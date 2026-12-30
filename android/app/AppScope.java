@@ -9,11 +9,11 @@ import static app.nexusproxy.mobile.Nexus.*;
 
 /** A single, immutable choice of per-app VPN policy for one TUN session. */
 final class AppScope {
- private final boolean only;
+ private final boolean only,webProxy;
  private final LinkedHashSet<String> packages=new LinkedHashSet<>();
  private static final String INVALID="应用分流配置不完整，请重新保存名单后连接";
 
- private AppScope(boolean only){this.only=only;}
+ private AppScope(boolean only,boolean webProxy){this.only=only;this.webProxy=only&&webProxy;}
  private void add(String name)throws Exception{
    require(name.matches("[a-zA-Z0-9_.]+")&&!name.equals(app.getPackageName()),"应用分流包名无效，请重新选择应用");
    packages.add(name);
@@ -34,7 +34,7 @@ final class AppScope {
      list=plan.optJSONArray("exclude");
    }
    require(list!=null,INVALID);
-   AppScope policy=new AppScope(only);
+   AppScope policy=new AppScope(only,scope==null||scope.optBoolean("webProxy",true));
    for(int i=0;i<list.length();i++){
      require(list.opt(i) instanceof String,INVALID);
      policy.add(list.getString(i));
@@ -49,7 +49,26 @@ final class AppScope {
    require(saved instanceof String,INVALID);
    Set<String> names=new HashSet<>(Arrays.asList(((String)saved).split("[\\s\\p{Z}\\uFEFF,，;；]+")));
    names.remove("");
-   require(allow==only&&packages.equals(names),"应用分流名单已变更，已停止恢复旧连接，请打开应用重新连接");
+   require(allow==only&&packages.equals(names)&&(!only||webProxy==profile.optBoolean("whiteWebProxy",true)),
+       "应用分流设置已变更，已停止恢复旧连接，请打开应用重新连接");
+ }
+ // Hint only on the allow-listed VPN network, never on the underlying
+ // Wi-Fi or cellular network. Non-HTTP traffic still uses the original TUN.
+ void configureWebProxy(VpnService.Builder builder,int port,JSONObject scope)throws Exception{
+   if(!webProxy)return;
+   try{
+     android.net.ConnectivityManager cm=app.getSystemService(android.net.ConnectivityManager.class);
+     if(cm.getDefaultProxy()!=null){
+       scope.put("webProxy","existing");
+       return;
+     }
+     builder.setHttpProxy(android.net.ProxyInfo.buildDirectProxy("127.0.0.1",port,
+         Arrays.asList("localhost","127.0.0.1","*.local","*.lan")));
+     scope.put("webProxy","configured");
+   }catch(IllegalArgumentException|SecurityException|UnsupportedOperationException e){
+     // A ROM can reject the optional hint. Do not change the list or bypass VPN.
+     scope.put("webProxy","unsupported");
+   }
  }
  JSONObject apply(VpnService.Builder builder)throws Exception{
    PackageManager pm=app.getPackageManager();

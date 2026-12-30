@@ -97,6 +97,15 @@ public final class MainActivity extends Activity {
       }catch(Exception e){resolve(key,null,error(e));}});return;
     }
     if(op.equals("stop")){serial.execute(()->{Tunnel.disconnect();resolve(key,null,"");});return;}
+    if(op.equals("appDetails")){
+     runOnUiThread(()->{try{
+       String pkg=(String)new JSONTokener(raw).nextValue();
+       if(!AppCatalog.canShowDetails(pkg))throw new IllegalArgumentException();
+       startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.fromParts("package",pkg,null)));
+       resolve(key,null,"");
+     }catch(Exception e){resolve(key,null,"无法打开应用信息，请在系统设置中选择目标应用");}});
+     return;
+    }
     if(op.equals("notifySettings")||op.equals("statusSettings")){
      runOnUiThread(()->{try{
        Intent i=new Intent("notifySettings".equals(op)?android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS:android.provider.Settings.ACTION_SETTINGS);

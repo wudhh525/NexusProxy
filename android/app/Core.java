@@ -443,7 +443,7 @@ final class Core {
    case "hy2Fingerprint":return Certificate.inspect(d);
    case "fetch":return Net.subscription(d);
    case "aiCheck":return Net.ai(need(Tunnel.live),s);
-   case "apps":return AppCatalog.list();
+   case "apps":return AppCatalog.list(Boolean.TRUE.equals(value));
    case "closeApps":AppCatalog.clear();return null;
    case "platform":return obj("abi",abi(),"xray",hasXray(),"android",android.os.Build.VERSION.RELEASE,"sdk",android.os.Build.VERSION.SDK_INT);
    case "network":return Net.network();
@@ -467,6 +467,7 @@ final class Core {
   }
   // Avoid invalidating an unchanged legacy profile on its first save.
   key.put(d.optBoolean("tcpRace")).put(d.optBoolean("worldList"));
+  if(d.optBoolean("onlyApps"))key.put(d.optBoolean("whiteWebProxy",true));
   return key.toString();
  }
 }
