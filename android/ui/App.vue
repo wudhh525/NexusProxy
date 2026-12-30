@@ -3311,7 +3311,7 @@ onMounted(async () => {
             连接后经本地 SOCKS 入口验证主线路，先试 Google，再试 Cloudflare；未匹配直连时通过内核验证当前节点，全部直连时验证百度。验证结果与节点延迟分开，不代表其他应用一定联网成功。
           </p>
           <div class="setting">
-            <span>NexusProxy 0.7.9 · Android {{abi}}</span
+            <span>NexusProxy 0.7.10 · Android {{abi}}</span
             ><button
               class="link"
               @click="
@@ -3360,6 +3360,7 @@ onMounted(async () => {
             </div>
             <small>{{p.onlyApps?"仅选中应用进入 VPN，其他应用使用原网络。至少选择一项。":"选中应用使用原网络，其余应用进入 VPN。留空即全部接管。"}}两份名单独立保存。</small>
             <button class="light appManage" @click="open('apps')">{{locked||testing?"查看名单":"选择应用"}} · 已选 {{chosenApps.size}} 个<ChevronRight/></button>
+            <small v-if="!p.onlyApps&&!locked&&!testing">想让少数应用进入 VPN？在「选择应用」里勾选它们后点「反选全部」，或直接「按白名单反选」。</small>
             <template v-if="reviewAvailable">
               <small>{{googleGaps.host?"仅勾选 Gemini 不会接管 Google 应用代发的请求。":"Google 账号登录异常时，可检查是否需要接管 Google Play 服务。"}}</small>
               <button class="link" @click="open('links')">核对关联应用<ChevronRight/></button>
@@ -3740,7 +3741,7 @@ onMounted(async () => {
       <p>{{ fatal }}</p>
     </div>
 
-    <AppPicker v-if="modal==='apps'||modal==='links'" :review="modal==='links'" :value="appText" :only="p.onlyApps" :locked="locked||!!testing" :saving="savingApps" :error="msg" @close="close" @apply="applyApps"/>
+    <AppPicker v-if="modal==='apps'||modal==='links'" :review="modal==='links'" :value="appText" :allow-names="allowedApps" :only="p.onlyApps" :locked="locked||!!testing" :saving="savingApps" :error="msg" @close="close" @apply="applyApps"/>
     <ShareDialog v-else-if="modal==='share'" :items="pickedRows" :mobile="true" :parse="parseNodes" :send="sendNodes" @done="doneSharing" @close="close"/>
     <div v-else-if="modal" class="overlay" @mousedown.self="close">
       <div class="dialog card">

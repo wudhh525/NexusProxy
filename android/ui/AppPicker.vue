@@ -3,9 +3,9 @@ import {computed, onMounted, onBeforeUnmount, ref, shallowRef, watch} from "vue"
 import {Check, ChevronLeft, ChevronRight, RefreshCw, Search, Undo2, X} from "lucide-vue-next";
 import {api} from "./bridge";
 import {GOOGLE_APP, GOOGLE_PLAY, googleLinks} from "./googleScope";
+import {invertBlacklist,type AppItem as Item} from "./blacklist";
 
-type Item={pkg:string;label:string;system?:boolean;uid?:number;shared?:boolean;helper?:boolean;enabled?:boolean};
-const props=defineProps<{value:string;only:boolean;locked:boolean;saving:boolean;error:string;review?:boolean}>();
+const props=defineProps<{value:string;allowNames:ReadonlySet<string>;only:boolean;locked:boolean;saving:boolean;error:string;review?:boolean}>();
 const emit=defineEmits<{apply:[value:string];close:[]}>();
 const draft=ref(props.value), previous=ref<string|null>(null), editing=ref(false);
 const items=shallowRef<Item[]>([]), loading=ref(false), failed=ref(""), refresh=ref(0);
@@ -23,6 +23,31 @@ const sharedSelected=computed(()=>new Set(items.value
 const invalid=computed(()=>[...selected.value].some(pkg=>!/^[a-zA-Z0-9_.]+$/.test(pkg)||pkg==="app.nexusproxy.mobile"));
 const readonly=computed(()=>props.locked||props.saving);
 const reviewing=ref(!!props.review&&props.only);
+const reverse=ref<"current"|"white"|null>(null),includeHost=ref(false),clearStale=ref(false);
+const reverseSource=computed(()=>reverse.value==="white"?props.allowNames:selected.value);
+const offerHost=computed(()=>googleLinks(reverseSource.value).host&&items.value.some(a=>a.pkg===GOOGLE_APP&&a.enabled));
+const preview=computed(()=>{
+  const source=new Set(reverseSource.value);
+  if(offerHost.value&&includeHost.value)source.add(GOOGLE_APP);
+  return invertBlacklist(items.value,selected.value,source);
+});
+const canReverse=computed(()=>!props.only&&!readonly.value&&!loading.value&&!failed.value&&!invalid.value&&items.value.some(a=>!a.helper&&a.enabled));
+const canApplyReverse=computed(()=>!!reverse.value&&canReverse.value&&
+  (!reverseSource.value.size||preview.value.vpn.length>0)&&(!preview.value.unresolved.length||clearStale.value));
+function startReverse(from:"current"|"white"){
+  if(!canReverse.value)return;
+  includeHost.value=false;
+  reverse.value=from;
+  void load();
+}
+function applyReverse(){
+  if(!canApplyReverse.value)return;
+  changeDraft(preview.value.next);
+  reverse.value=null;
+  term.value="";
+  kind.value=scope.value="all";
+  page.value=0;
+}
 const links=computed(()=>googleLinks(selected.value));
 const suggestions=computed(()=>{
   if(!props.only)return [];
@@ -67,6 +92,7 @@ const tabs=computed(()=>[
 ]);
 const shown=computed(()=>scope.value==="all"?matches.value:
   matches.value.filter(a=>selected.value.has(a.pkg)===(scope.value==="yes")));
+const canAdd=computed(()=>shown.value.some(a=>a.enabled!==false&&!selected.value.has(a.pkg)));
 const pageSize=32;
 const pages=computed(()=>Math.max(1,Math.ceil(shown.value.length/pageSize)));
 const rows=computed(()=>shown.value.slice(page.value*pageSize,(page.value+1)*pageSize));
@@ -76,8 +102,13 @@ watch(page,()=>{if(list.value)list.value.scrollTop=0});
 async function load(){
   if(loading.value)return;
   loading.value=true;
+  clearStale.value=false;
   failed.value="";
-  try{items.value=await api("apps",props.only);failedIcons.value.clear();refresh.value++}
+  try{
+    const known=props.only?true:{known:[...new Set([...selected.value,...props.allowNames,GOOGLE_APP])]};
+    items.value=await api("apps",known);
+    failedIcons.value.clear();refresh.value++;
+  }
   catch(e){failed.value="读取应用列表失败，可刷新或手动输入包名。"}
   finally{loading.value=false}
 }
@@ -87,8 +118,11 @@ function modify(action:"add"|"remove"|"invert",one?:Item){
   // Take one snapshot: changing the selection may also change the active filter.
   for(const a of one?[one]:shown.value){
     if(action==="remove"||(action==="invert"&&set.has(a.pkg)))set.delete(a.pkg);
-    else set.add(a.pkg);
+    else if(a.enabled!==false)set.add(a.pkg);
   }
+  changeDraft(set);
+}
+function changeDraft(set:Set<string>){
   const next=[...set].join("\n");
   if(draft.value!==next){previous.value=draft.value;draft.value=next}
 }
@@ -109,12 +143,42 @@ onBeforeUnmount(()=>{
   <div class="overlay catalogBackdrop">
     <section class="card catalog" role="dialog" aria-modal="true" aria-label="选择应用">
       <header>
-        <div><h2>{{only?"白名单":"黑名单"}} · {{reviewing?"核对关联应用":"选择应用"}}</h2>
-          <small>{{only?"仅勾选的应用进入 VPN":"勾选的应用绕过 VPN"}} · 已选 {{selected.size}}</small>
+        <div><h2>{{only?"白名单":"黑名单"}} · {{reverse?"反选预览":reviewing?"核对关联应用":"选择应用"}}</h2>
+          <small v-if="reverse">{{reverse==="white"?"按已保存的白名单":"按黑名单当前勾选"}}反选 · 不修改白名单</small>
+          <small v-else>{{only?"仅勾选的应用进入 VPN":"勾选的应用绕过 VPN"}} · 已选 {{selected.size}}</small>
         </div>
         <button aria-label="关闭" :disabled="saving" @click="emit('close')"><X/></button>
       </header>
-      <template v-if="reviewing">
+      <template v-if="reverse">
+        <div class="catalogRows reviewApps">
+          <p v-if="loading">正在核对应用和共享 UID…</p>
+          <p v-else-if="failed" class="bad">{{failed}}</p>
+          <template v-else>
+            <p>{{reverse==="white"?"白名单中的应用":"当前勾选的应用"}}及共享 UID 的应用进入 VPN，其他可见的启动器应用加入黑名单。忽略搜索、筛选和分页。</p>
+            <label v-if="offerHost">
+              <span><b>同时让 Google 应用进入 VPN</b><small>Gemini 的部分请求由它发出。勾选会接管整个 Google 应用。</small></span>
+              <input type="checkbox" v-model="includeHost" :disabled="readonly"/>
+            </label>
+            <details v-for="group in [{name:'进入 VPN · 遵循路由模式',rows:preview.vpn},{name:'绕过 VPN · 直连',rows:preview.direct}]" :key="group.name">
+              <summary>{{group.name}}（{{group.rows.length}}）</summary>
+              <div v-for="a in group.rows" :key="a.pkg"><b>{{a.label}}</b><small>{{a.pkg}}{{a.shared?' · 共享 UID '+a.uid:''}}</small></div>
+            </details>
+            <p class="bad" v-if="preview.missing.length">来源中 {{preview.missing.length}} 项不可用：{{preview.missing.join('、')}}。{{!preview.vpn.length?'没有可接管项，请先核对名单。':''}}</p>
+            <small v-if="preview.unavailable.length">系统无法核验，不自动勾选：{{preview.unavailable.map(a=>a.label).join('、')}}。共享 UID 的应用仍跟随同组。</small>
+            <label v-if="preview.unresolved.length">
+              <span><b>同时移除黑名单中 {{preview.unresolved.length}} 个不可用项</b>
+                <small class="bad">{{preview.unresolved.join('、')}}</small>
+                <small>保留这些包名可能导致 VPN 无法启动。移除后，若应用重新可用，默认进入 VPN。不确定请返回核对。</small>
+              </span>
+              <input type="checkbox" v-model="clearStale" :disabled="readonly"/>
+            </label>
+            <p v-if="!preview.next.size">反选后黑名单为空，所有其他应用都将进入 VPN。</p>
+            <p v-else-if="!preview.vpn.length">没有选中应用，列出的启动器应用将全部直连。</p>
+            <small>未列出的服务、新安装的应用默认进入 VPN，和严格白名单不同。反选后仍需点「保存名单」，可在保存前撤销。</small>
+          </template>
+        </div>
+      </template>
+      <template v-else-if="reviewing">
         <div class="catalogRows reviewApps">
           <p>其他应用代发的请求不会自动跟随白名单。请确认是否一起接管：</p>
           <small v-if="loading">正在核对本机安装状态…</small>
@@ -143,10 +207,14 @@ onBeforeUnmount(()=>{
             @click="scope=tab.id">{{tab.name}} {{tab.count}}</button>
         </div>
         <div class="catalogActions" v-if="!locked">
-          <button :disabled="!shown.length||loading||saving||scope==='yes'" @click="modify('add')">全选结果</button>
-          <button :disabled="!shown.length||loading||saving" @click="modify('invert')">反选</button>
+          <button :disabled="!canAdd||loading||saving" @click="modify('add')">全选结果</button>
+          <button v-if="scope==='all'&&(only||term.trim()||kind!=='all')" :disabled="(!canAdd&&!hits)||loading||saving" @click="modify('invert')">反选结果</button>
           <button :disabled="!hits||loading||saving||scope==='no'" @click="modify('remove')">移除结果</button>
           <button :disabled="previous===null||saving" @click="undo"><Undo2/>撤销</button>
+        </div>
+        <div v-if="!only&&!locked" class="reverseActions">
+          <button :disabled="!canReverse" @click="startReverse('current')">反选全部</button>
+          <button :disabled="!canReverse||!allowNames.size" @click="startReverse('white')">按白名单反选 · {{allowNames.size}}</button>
         </div>
         <small v-if="only&&selected.size">旧连接可能仍走原网络。请保存工作，在「应用信息」中停止目标应用，连上后再打开。无需清除数据。</small>
         <small v-if="failed||detailsError" class="bad">{{failed||detailsError}}</small>
@@ -157,9 +225,10 @@ onBeforeUnmount(()=>{
               alt="" loading="lazy" decoding="async" @error="failedIcons.add(a.pkg)"/>
             <i v-else>{{a.system===undefined?'#':a.label.slice(0,1)}}</i>
             <span><b>{{a.label}}</b><small>{{a.pkg}}</small>
+              <small v-if="a.enabled===false" class="bad">{{selected.has(a.pkg)?"系统无法核验，连接前请取消勾选":"系统无法核验，不可单独选择"}}</small>
               <small v-if="a.shared" class="shared">共享 UID {{a.uid}}{{!selected.has(a.pkg)&&sharedSelected.has(a.uid)?(only?" · 同组已接管":" · 同组已绕过"):""}}</small>
             </span>
-            <input type="checkbox" :disabled="readonly" :checked="selected.has(a.pkg)" @change="modify('invert',a)"/>
+            <input type="checkbox" :disabled="readonly||(a.enabled===false&&!selected.has(a.pkg))" :checked="selected.has(a.pkg)" @change="modify('invert',a)"/>
           </label>
           <button v-if="only&&selected.has(a.pkg)&&a.enabled&&!a.helper&&a.pkg!==GOOGLE_PLAY" :disabled="saving" :aria-label="a.label+' · 应用信息'" @click="showDetails(a.pkg)">应用信息</button>
           </div>
@@ -175,11 +244,16 @@ onBeforeUnmount(()=>{
         <small>每行一个包名。未在启动器中显示的应用也可手动添加。重复项自动合并。</small>
         <textarea v-model="draft" :readonly="readonly" @input="previous=null" spellcheck="false" placeholder="com.example.app" aria-label="编辑应用包名"/>
       </template>
-      <small v-if="error||invalid" class="bad">{{error||"包名无效或包含星枢代理自身，请手动修正。"}}</small>
+      <small v-if="reverse">预览中 · 尚未更改黑名单</small>
+      <small v-else-if="error||invalid" class="bad">{{error||"包名无效或包含星枢代理自身，请手动修正。"}}</small>
       <small v-else-if="sharedSelected.size" class="shared">Android 按 UID 分流。同一 UID 的应用不能单独设置，勾选其中一个会影响整组。</small>
       <small v-else-if="locked">当前只读，断开 VPN 并停止检测后可修改。</small>
       <small v-else-if="!selected.size">{{only?"白名单为空，连接前请至少选择一项。":"黑名单为空，所有其他应用都将进入 VPN。"}}</small>
-      <footer>
+      <footer v-if="reverse">
+        <button @click="reverse=null">返回名单</button>
+        <button class="primary" :disabled="!canApplyReverse" @click="applyReverse"><Check/>应用反选</button>
+      </footer>
+      <footer v-else>
         <button v-if="reviewing" :disabled="saving" @click="reviewing=false;extras=[]">返回名单</button>
         <button v-else @click="editing=!editing">{{editing?"返回列表":"手动包名"}}</button>
         <button v-if="!locked" :disabled="saving" @click="emit('close')">取消</button>
@@ -209,6 +283,12 @@ onBeforeUnmount(()=>{
 .catalogTabs button{font-weight:500;color:var(--sub);padding:0 2px;font-variant-numeric:tabular-nums}
 .catalogTabs button[aria-pressed=true]{background:var(--card);box-shadow:0 1px 6px #12275912;color:var(--brand);font-weight:700}
 .catalogActions{margin:-7px 0;gap:0}
+.reverseActions{display:grid;grid-template-columns:2fr 3fr;gap:8px}
+.reverseActions button{background:var(--light);border-radius:11px}
+.reviewApps details{margin:10px 0;padding:10px;background:var(--fade);border-radius:12px;overflow-wrap:anywhere}
+.reviewApps summary{color:var(--brand);font-size:14px;font-weight:600;cursor:pointer}
+.reviewApps details div{padding-top:10px}
+.reviewApps p{overflow-wrap:anywhere}
 .catalogRows,.catalog textarea{flex:1;min-height:0;border-block:1px solid var(--border);overflow:auto;overscroll-behavior:contain}
 .catalog textarea{padding:12px;background:var(--fade);font-size:14px;resize:none}
 .catalogRows label{display:flex;align-items:center;flex-direction:row;gap:11px;padding:10px 9px;border-radius:12px;cursor:pointer}

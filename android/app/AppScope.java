@@ -70,6 +70,14 @@ final class AppScope {
      scope.put("webProxy","unsupported");
    }
  }
+ // Launcher activities can be visible even when the package cannot be used
+ // by this Android user. Recheck at establish time even after picker validation.
+ static ApplicationInfo resolve(PackageManager pm,String name){
+   try{
+     ApplicationInfo info=pm.getApplicationInfo(name,0);
+     return info.enabled&&name.equals(info.packageName)&&info.uid!=app.getApplicationInfo().uid?info:null;
+   }catch(PackageManager.NameNotFoundException|SecurityException e){return null;}
+ }
  JSONObject apply(VpnService.Builder builder)throws Exception{
    PackageManager pm=app.getPackageManager();
    Set<Integer> uids=new HashSet<>();
@@ -78,9 +86,8 @@ final class AppScope {
    if(!only)builder.addDisallowedApplication(app.getPackageName());
    for(String name:packages){
      try{
-       ApplicationInfo info=pm.getApplicationInfo(name,0);
-       require(info.uid!=app.getApplicationInfo().uid,"应用分流不能包含代理自身或与其共享身份的应用");
-       if(!info.enabled){missing.add(name);continue;}
+       ApplicationInfo info=resolve(pm,name);
+       if(info==null){missing.add(name);continue;}
        if(only)builder.addAllowedApplication(name);
        else builder.addDisallowedApplication(name);
        uids.add(info.uid);

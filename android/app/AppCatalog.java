@@ -23,38 +23,43 @@ final class AppCatalog {
   icons.evictAll();
  }
 
- static JSONArray list(boolean allowList) throws Exception {
+ private static String label(PackageManager pm,ApplicationInfo info){
+  try{
+   CharSequence value=info.loadLabel(pm);
+   if(value!=null&&!value.toString().trim().isEmpty())return value.toString().trim();
+  }catch(RuntimeException ignored){}
+  return info.packageName;
+ }
+
+ static JSONArray list(boolean allowList,JSONArray known) throws Exception {
   PackageManager pm=app.getPackageManager();
   Intent launch=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
   Map<String,String> labels=new HashMap<>();
   Map<String,ApplicationInfo> apps=new HashMap<>();
+  Set<String> unavailable=new HashSet<>();
   for(ResolveInfo r:pm.queryIntentActivities(launch,0)){
    if(r.activityInfo==null||r.activityInfo.applicationInfo==null)continue;
    ApplicationInfo info=r.activityInfo.applicationInfo;
    String pkg=info.packageName;
-   if(pkg==null||pkg.equals(app.getPackageName())||labels.containsKey(pkg))continue;
-   String label=pkg;
-   try{
-    CharSequence value=info.loadLabel(pm);
-    if(value!=null&&!value.toString().trim().isEmpty())label=value.toString().trim();
-   }catch(RuntimeException ignored){}
-   labels.put(pkg,label);
+   if(pkg==null||!info.enabled||info.uid==app.getApplicationInfo().uid||labels.containsKey(pkg))continue;
+   ApplicationInfo verified=AppScope.resolve(pm,pkg);
+   if(verified==null||verified.uid!=info.uid)unavailable.add(pkg);
+   labels.put(pkg,label(pm,info));
    apps.put(pkg,info);
   }
-  // The Google app hosts Gemini. Play services may handle sign-in without
-  // exposing a launcher activity. Keep the ordinary exclusion list unchanged.
+  // Resolve only the named services, not the whole installed package list.
+  // A manually entered service may share a UID with a launcher app.
   Set<String> helpers=new HashSet<>();
-  if(allowList){
-   for(String pkg:new String[]{"com.google.android.googlequicksearchbox","com.google.android.gms"}){
-    if(apps.containsKey(pkg))continue;
-    try{
-     ApplicationInfo info=pm.getApplicationInfo(pkg,0);
-     if(!info.enabled)continue;
-     labels.put(pkg,pkg.endsWith(".gms")?"Google Play 服务":"Google");
-     apps.put(pkg,info);
-     helpers.add(pkg);
-    }catch(PackageManager.NameNotFoundException | SecurityException unavailable){}
-   }
+  Set<String> requested=new HashSet<>();
+  if(allowList)Collections.addAll(requested,"com.google.android.googlequicksearchbox","com.google.android.gms");
+  if(known!=null)for(int i=0;i<known.length();i++)requested.add(known.optString(i));
+  for(String pkg:requested){
+   if(apps.containsKey(pkg))continue;
+   ApplicationInfo info=AppScope.resolve(pm,pkg);
+   if(info==null)continue;
+   labels.put(pkg,label(pm,info));
+   apps.put(pkg,info);
+   helpers.add(pkg);
   }
   List<String> packages=new ArrayList<>(labels.keySet());
   java.text.Collator order=java.text.Collator.getInstance(Locale.getDefault());
@@ -69,7 +74,7 @@ final class AppCatalog {
    boolean system=(apps.get(pkg).flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;
    int uid=apps.get(pkg).uid;
    rows.put(obj("pkg",pkg,"label",labels.get(pkg),"system",system,"uid",uid,"shared",counts.get(uid)>1,
-     "helper",helpers.contains(pkg),"enabled",apps.get(pkg).enabled));
+     "helper",helpers.contains(pkg),"enabled",!unavailable.contains(pkg)));
   }
   visible=Collections.unmodifiableMap(apps);
   icons.evictAll();

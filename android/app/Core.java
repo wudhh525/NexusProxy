@@ -443,7 +443,7 @@ final class Core {
    case "hy2Fingerprint":return Certificate.inspect(d);
    case "fetch":return Net.subscription(d);
    case "aiCheck":return Net.ai(need(Tunnel.live),s);
-   case "apps":return AppCatalog.list(Boolean.TRUE.equals(value));
+   case "apps":return AppCatalog.list(Boolean.TRUE.equals(value),d.optJSONArray("known"));
    case "closeApps":AppCatalog.clear();return null;
    case "platform":return obj("abi",abi(),"xray",hasXray(),"android",android.os.Build.VERSION.RELEASE,"sdk",android.os.Build.VERSION.SDK_INT);
    case "network":return Net.network();

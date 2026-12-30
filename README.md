@@ -5,7 +5,7 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 | 平台 | 版本 | 网络接入 | 安装包选择 |
 | --- | --- | --- | --- |
 | Windows x64 | 0.5.19 | 系统代理或本地端口 | [安装版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.19-android-0.7.6/NexusProxy-0.5.19-Setup-x64.exe) · [便携版](https://github.com/wudhh525/NexusProxy/releases/download/win-0.5.19-android-0.7.6/NexusProxy-0.5.19-x64.exe) |
-| Android 10 及以上 | 0.7.9 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.9/NexusProxy-0.7.9-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.9/NexusProxy-0.7.9-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.9) |
+| Android 10 及以上 | 0.7.10 | Android VpnService，支持按应用分流 | [多数手机选 arm64-v8a](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.10/NexusProxy-0.7.10-android-arm64-v8a.apk) · [通用版](https://github.com/wudhh525/NexusProxy/releases/download/android-0.7.10/NexusProxy-0.7.10-android-universal.apk) · [其他架构](https://github.com/wudhh525/NexusProxy/releases/tag/android-0.7.10) |
 
 [版本记录](CHANGELOG.md) · [发布页](https://github.com/wudhh525/NexusProxy/releases)
 
@@ -13,8 +13,10 @@ Windows 与 Android 双平台代理客户端，使用 Mihomo 和 Xray，支持�
 
 1. 在节点中心导入自己的节点或订阅，使用延迟测试确认可用性。下载测试会实际消耗流量。
 2. 选择节点和路由模式。Windows 开启系统代理，Android 首次使用时确认系统 VPN 授权。
-3. Android「设置 → 网络 → 应用分流」：白名单仅接管勾选应用，黑名单让勾选应用绕过 VPN。名单分别保存；列表可筛选全部、已选、未选及用户 / 系统应用。批量操作针对过滤后的所有页，保存前可撤销或取消。图标来自系统可见的启动器应用，不上传应用列表。
+3. Android「设置 → 网络 → 应用分流」：白名单仅接管勾选应用，黑名单让勾选应用绕过 VPN。名单分别保存；列表可筛选全部、已选、未选及用户 / 系统应用。「全选结果」「移除结果」针对过滤后的所有页，保存前可撤销或取消。图标来自系统可见的启动器应用，不上传应用列表。
    - 如果只想让勾选的应用走代理，选「白名单 → 选择应用 → 保存名单 → 仅名单内全局代理」。选择「按规则分流」时，接管的应用仍可能命中国内直连规则。
+   - 如需改用黑名单：断开 VPN，在「黑名单 → 选择应用」中点「按白名单反选」，或先只勾选想进入 VPN 的应用再点「反选全部」。核对预览，点「应用反选 → 保存名单」。想让接管的流量都走代理时选择「名单外全局代理」。白名单不会改变。
+   - 两种黑名单反选都跨全部页，不受当前筛选影响。反选只自动加入当前用户可见且能核验的启动器应用，按共享 UID 一起处理。新安装应用、未列出服务仍默认进入 VPN，与严格白名单不同。未识别的旧包名不会自动删除，请在连接前核对。
    - [Android 上的 Gemini 由 Google 应用托管](https://support.google.com/gemini/answer/13594961?hl=zh-Hans)。保存时可确认加入 Google 应用；Google Play 服务仅在需要时选择。加入后接管的是整个应用，包含它代其他应用发出的请求，不会自动添加。外部浏览器也需要单独选择。
    - 「白名单网页兼容」默认开启。只为白名单 VPN 网络设置本机 HTTP 代理，仍由同一个内核分流，不改 Wi-Fi 代理。检测到原网络已有代理时跳过。应用可能忽略代理提示；若应用拒绝 HTTP 代理可关闭此项。
    - 修改名单前先断开 VPN。**旧连接可能继续沿用原线路，即使网页已经可以访问。** 如果要求从首次请求就按新名单走，请先保存工作，从「核对名单 → 应用信息」停止目标应用，连上后再打开，无需清除数据。名单中有不可用的包名时，按提示核对后再连接。
